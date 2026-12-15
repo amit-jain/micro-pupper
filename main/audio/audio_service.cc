@@ -1,3 +1,4 @@
+#include "freertos/idf_additions.h"
 #include "audio_service.h"
 #include <esp_log.h>
 
@@ -128,11 +129,24 @@ void AudioService::Start() {
 #endif
 
     /* Start the opus codec task */
+#ifdef CONFIG_BOARD_TYPE_HEYSANTA
+    // HeySanta: stack in PSRAM. With the always-on wake word AFE, this 26 KB stack in internal
+    // RAM left too little for the conversation AFE's task, which then silently failed to start.
+    // The wake word encoder already runs Opus on a PSRAM stack; this task does no flash I/O.
+    if (xTaskCreateWithCaps([](void* arg) {
+        AudioService* audio_service = (AudioService*)arg;
+        audio_service->OpusCodecTask();
+        vTaskDelete(NULL);
+    }, "opus_codec", 2048 * 13, this, 2, &opus_codec_task_handle_, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create opus_codec task");
+    }
+#else
     xTaskCreate([](void* arg) {
         AudioService* audio_service = (AudioService*)arg;
         audio_service->OpusCodecTask();
         vTaskDelete(NULL);
     }, "opus_codec", 2048 * 13, this, 2, &opus_codec_task_handle_);
+#endif
 }
 
 void AudioService::Stop() {

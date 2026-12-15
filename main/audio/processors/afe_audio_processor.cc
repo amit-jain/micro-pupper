@@ -1,3 +1,4 @@
+#include <esp_heap_caps.h>
 #include "afe_audio_processor.h"
 #include <esp_log.h>
 
@@ -63,11 +64,14 @@ void AfeAudioProcessor::Initialize(AudioCodec* codec, int frame_duration_ms) {
     afe_iface_ = esp_afe_handle_from_config(afe_config);
     afe_data_ = afe_iface_->create_from_config(afe_config);
     
-    xTaskCreate([](void* arg) {
+    if (xTaskCreate([](void* arg) {
         auto this_ = (AfeAudioProcessor*)arg;
         this_->AudioProcessorTask();
         vTaskDelete(NULL);
-    }, "audio_communication", 4096, this, 3, NULL);
+    }, "audio_communication", 4096, this, 3, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create audio_communication task (internal RAM free: %u)",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    }
 }
 
 AfeAudioProcessor::~AfeAudioProcessor() {

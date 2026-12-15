@@ -18,6 +18,16 @@
 #include <driver/gpio.h>
 #include <arpa/inet.h>
 
+#ifdef CONFIG_BOARD_TYPE_HEYSANTA
+// Santa shakes his head from when the child is heard until he finishes talking
+// (as in xiaozhi-esp32-client's HeySanta application code). Called directly on the
+// board: the shipped route through a BLE/MCP tool call spawned a thread per call.
+void HeySantaHeadShake(bool start);  // main/boards/HeySanta/HeySanta.cc
+static void SantaHeadShake(BleProtocol* /*unused*/, bool start) {
+    HeySantaHeadShake(start);
+}
+#endif
+
 #define TAG "Application"
 
 static const char* const STATE_STRINGS[] = {
@@ -481,6 +491,9 @@ void Application::Start() {
                 }
 #endif
             } else if (strcmp(state->valuestring, "stop") == 0) {
+#ifdef CONFIG_BOARD_TYPE_HEYSANTA
+                SantaHeadShake(ble_protocol_.get(), false);
+#endif
                 Schedule([this]() {
                     if (device_state_ == kDeviceStateSpeaking) {
 
@@ -516,6 +529,9 @@ void Application::Start() {
             auto text = cJSON_GetObjectItem(root, "text");
             if (cJSON_IsString(text)) {
                 ESP_LOGI(TAG, ">> %s", text->valuestring);
+#ifdef CONFIG_BOARD_TYPE_HEYSANTA
+                SantaHeadShake(ble_protocol_.get(), true);
+#endif
                 Schedule([this, display, message = std::string(text->valuestring)]() {
                     display->SetChatMessage("user", message.c_str());
                 });
@@ -904,6 +920,7 @@ void Application::SetDeviceState(DeviceState state) {
             if (listening_mode_ != kListeningModeRealtime) {
                 audio_service_.EnableVoiceProcessing(false);
                 // Only AFE wake word can be detected in speaking mode
+                // (HeySanta: saying "Hi Jolly" is how to interrupt Santa).
 #if CONFIG_USE_AFE_WAKE_WORD
                 audio_service_.EnableWakeWordDetection(true);
 #else
@@ -1053,6 +1070,33 @@ void Application::ProcessBleTextCommand(const std::string& text) {
     }
     
     ESP_LOGI(TAG, "🔵 Decoded text: '%s'", decoded_text.c_str());
+
+#ifdef CONFIG_BOARD_TYPE_HEYSANTA
+    // HeySanta on the local server: BLE text is something the child said. Send it the way the
+    // wake word is sent ("listen"/"detect" with text); the server answers it as a chat turn.
+    // (MangDang's server spoke the text aloud instead; that request means nothing locally.)
+    Schedule([this, decoded_text]() {
+        if (!protocol_) {
+            SendBleTextResponse("error", "Protocol not available");
+            return;
+        }
+        if (device_state_ == kDeviceStateSpeaking) {
+            AbortSpeaking(kAbortReasonNone);
+        }
+        if (!protocol_->IsAudioChannelOpened()) {
+            SetDeviceState(kDeviceStateConnecting);
+            if (!protocol_->OpenAudioChannel()) {
+                SendBleTextResponse("error", "Failed to open audio channel");
+                return;
+            }
+        }
+        ESP_LOGI(TAG, "BLE text as user speech: %s", decoded_text.c_str());
+        protocol_->SendWakeWordDetected(decoded_text);
+        SetListeningMode(aec_mode_ == kAecOff ? kListeningModeAutoStop : kListeningModeRealtime);
+        SendBleTextResponse("ok", decoded_text);
+    });
+    return;
+#endif
     
     // Mark web control panel as active for TTS processing (like SpeakText does)
     // SetWebControlPanelActive(true);

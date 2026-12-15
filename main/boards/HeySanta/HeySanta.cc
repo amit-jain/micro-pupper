@@ -1,3 +1,13 @@
+// HeySanta board, rebuilt for a local trial firmware with an on-device wake word.
+//
+// The firmware MangDang shipped (HeySanta 0.9.0, built 2025-08-31) is not published.
+// This file combines the two public halves:
+//   - Santa hardware (ST7789 320x240 eyes, head and hip DC motors on LEDC PWM, camera)
+//     from mangdangroboticsclub/xiaozhi-esp32-client @ 4cc15ac "update PWM control for Santa";
+//   - the "be quiet" and "quit" tools from mangdangroboticsclub/micro-pupper @ e257fd4,
+//     whose application layer this tree is built on.
+// The continuous head shake while Santa talks follows the shipped firmware's log messages.
+
 #include "wifi_board.h"
 #include "display/lcd_display.h"
 #include "application.h"
@@ -6,775 +16,36 @@
 #include "esp32_camera.h"
 #include "mcp_server.h"
 #include "audio/codecs/santa_audio_codec.h"
-#include "assets/lang_config.h"
 #include "emoji_display.h"
 
 #include <esp_log.h>
 #include <esp_lcd_panel_vendor.h>
-#include "esp_lcd_st7735.h"
 #include <driver/i2c_master.h>
 #include <driver/spi_common.h>
+#include <driver/ledc.h>
 #include <wifi_station.h>
-
 #include "driver/gpio.h"
-#include "driver/uart.h"
+#include "esp_random.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 
-#include <string.h>
-#include <cmath>
+#include <atomic>
 #include <cstdlib>
 
 #define TAG "HeySanta"
 
-LV_FONT_DECLARE(font_puhui_20_4);
-LV_FONT_DECLARE(font_awesome_20_4);
+class HeySantaBoard;
+static HeySantaBoard* g_santa_board = nullptr;
 
-// ─────────────────────────────────────────────────────────────
-// STS3032 Servo Protocol Definitions
-// ─────────────────────────────────────────────────────────────
-#define SERVO_UART_NUM UART_NUM_1
-#define SERVO_TX_PIN GPIO_NUM_10
-#define SERVO_RX_PIN GPIO_NUM_11
-#define SERVO_TXEN_PIN GPIO_NUM_3
-#define SERVO_BAUD_RATE 1000000
+static const float m1_coefficient = 1.0;
+static const float m2_coefficient = 1.0;
 
-#define STS_FRAME_HEADER 0xFF
-#define STS_BROADCAST_ID 0xFE
-#define STS_PING 0x01
-#define STS_WRITE 0x03
-#define STS_SYNC_WRITE 0x83
-#define STS_TORQUE_ENABLE 0x28
-#define STS_GOAL_POSITION_L 0x2A
+// One head-shake cycle is 160 ms; stop on our own after ~15 s if no stop command arrives.
+static const int kShakeHalfCycleMs = 80;
+static const int kShakeMaxCycles = 15000 / (2 * kShakeHalfCycleMs);
 
-// Servo IDs
-#define SERVO_FL 2
-#define SERVO_FR 1
-#define SERVO_BL 4
-#define SERVO_BR 3
-
-// Neutral/Stance positions
-#define NEUTRAL_FL 90.0f
-#define NEUTRAL_FR 90.0f
-#define NEUTRAL_BL 270.0f
-#define NEUTRAL_BR 270.0f
-
-// ─────────────────────────────────────────────────────────────
-// QMI8658A IMU Definitions
-// IMPORTANT: must share the same physical I2C pins (GPIO1/2)
-// and the same I2C controller port as camera SCCB in this project.
-// ─────────────────────────────────────────────────────────────
-#define SHARED_I2C_PORT      I2C_NUM_1     // Use port 1 to match your earlier camera config
-#define SHARED_I2C_SDA_PIN   GPIO_NUM_1
-#define SHARED_I2C_SCL_PIN   GPIO_NUM_2
-#define SHARED_I2C_FREQ_HZ   400000
-
-#define IMU_I2C_ADDR         0x6A          // 7-bit
-#define IMU_CHIP_ID          0x05
-
-// QMI8658A Registers
-#define QMI_REG_CHIP_ID     0x00
-#define QMI_REG_CTRL1       0x02
-#define QMI_REG_CTRL2       0x03
-#define QMI_REG_CTRL3       0x04
-#define QMI_REG_CTRL7       0x08
-#define QMI_REG_STATUS0     0x2E
-#define QMI_REG_AX_L        0x35
-
-// IMU Configuration: ±8g accel, ±512 dps gyro, 500Hz ODR
-#define IMU_ACCEL_RANGE     0x20  // ±8g
-#define IMU_ACCEL_ODR       0x04  // 500Hz
-#define IMU_GYRO_RANGE      0x50  // ±512 dps
-#define IMU_GYRO_ODR        0x04  // 500Hz
-
-// ─────────────────────────────────────────────────────────────
-// Gyro Balance Configuration
-// ─────────────────────────────────────────────────────────────
-#define GYRO_BALANCE_ENABLED_DEFAULT    false
-#define GYRO_BALANCE_MAX_CORRECTION     90.0f
-#define GYRO_BALANCE_DEADZONE           0.5f
-#define GYRO_BALANCE_GAIN               1.6f
-#define GYRO_BALANCE_SMOOTHING          0.3f
-#define GYRO_BALANCE_DECAY              0.98f
-#define GYRO_BALANCE_UPDATE_INTERVAL_MS 50
-#define IMU_UPDATE_INTERVAL_MS          50
-#define GYRO_BALANCE_SPEED_MIN          150
-#define GYRO_BALANCE_SPEED_MAX          2000
-#define GYRO_BALANCE_SPEED_THRESHOLD    10.0f
-#define GYRO_BALANCE_SPEED_CURVE        1.2f
-#define GYRO_BALANCE_TOGGLE_THRESHOLD   150.0f
-#define GYRO_BALANCE_TOGGLE_WINDOW_MS   1000
-#define GYRO_BALANCE_TOGGLE_COOLDOWN_MS 1500
-
-// ─────────────────────────────────────────────────────────────
-// IMU Data Structure
-// ─────────────────────────────────────────────────────────────
-struct ImuData {
-    float accel_x, accel_y, accel_z;
-    float gyro_x, gyro_y, gyro_z;
-    float accel_magnitude;
-};
-
-// ─────────────────────────────────────────────────────────────
-// IMU Controller Class (QMI8658A driver - using new i2c_master API)
-// ─────────────────────────────────────────────────────────────
-class ImuController {
-private:
-    bool initialized_ = false;
-    uint8_t accel_range_ = IMU_ACCEL_RANGE;
-    uint8_t gyro_range_ = IMU_GYRO_RANGE;
-    i2c_master_bus_handle_t i2c_bus_ = nullptr;
-    i2c_master_dev_handle_t i2c_dev_ = nullptr;
-    
-    esp_err_t WriteReg(uint8_t reg, uint8_t value) {
-        uint8_t buf[2] = {reg, value};
-        return i2c_master_transmit(i2c_dev_, buf, 2, 1000 / portTICK_PERIOD_MS);
-    }
-    
-    esp_err_t ReadReg(uint8_t reg, uint8_t* value) {
-        return i2c_master_transmit_receive(i2c_dev_, &reg, 1, value, 1, 
-                                           1000 / portTICK_PERIOD_MS);
-    }
-    
-    esp_err_t ReadRegs(uint8_t reg, uint8_t* buf, size_t len) {
-        return i2c_master_transmit_receive(i2c_dev_, &reg, 1, buf, len, 
-                                           1000 / portTICK_PERIOD_MS);
-    }
-    
-    float AccelToMs2(int16_t raw) {
-        float sensitivity;
-        uint8_t range_bits = (accel_range_ >> 4) & 0x07;
-        switch (range_bits) {
-            case 0x00: sensitivity = 16384.0f; break;  // ±2g
-            case 0x01: sensitivity = 8192.0f;  break;  // ±4g
-            case 0x02: sensitivity = 4096.0f;  break;  // ±8g
-            case 0x03: sensitivity = 2048.0f;  break;  // ±16g
-            default:   sensitivity = 4096.0f;
-        }
-        return (raw / sensitivity) * 9.81f;
-    }
-    
-    float GyroToDps(int16_t raw) {
-        float sensitivity;
-        uint8_t range_bits = (gyro_range_ >> 4) & 0x07;
-        switch (range_bits) {
-            case 0x00: sensitivity = 2048.0f; break;   // ±16 dps
-            case 0x01: sensitivity = 1024.0f; break;   // ±32 dps
-            case 0x02: sensitivity = 512.0f;  break;   // ±64 dps
-            case 0x03: sensitivity = 256.0f;  break;   // ±128 dps
-            case 0x04: sensitivity = 128.0f;  break;   // ±256 dps
-            case 0x05: sensitivity = 64.0f;   break;   // ±512 dps
-            case 0x06: sensitivity = 32.0f;   break;   // ±1024 dps
-            case 0x07: sensitivity = 16.0f;   break;   // ±2048 dps
-            default:   sensitivity = 64.0f;
-        }
-        return raw / sensitivity;
-    }
-
-public:
-    // Initialize using an existing i2c_master device handle (shared bus)
-    bool Initialize(i2c_master_dev_handle_t dev) {
-        ESP_LOGI(TAG, "Initializing QMI8658A IMU (shared i2c)...");
-        if (!dev) {
-            ESP_LOGE(TAG, "IMU device handle is null");
-            return false;
-        }
-        i2c_dev_ = dev;
-        vTaskDelay(pdMS_TO_TICKS(50));
-
-        uint8_t chip_id = 0;
-        esp_err_t err = ReadReg(QMI_REG_CHIP_ID, &chip_id);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "IMU Read chip id failed: %s", esp_err_to_name(err));
-            return false;
-        }
-        if (chip_id != IMU_CHIP_ID) {
-            ESP_LOGE(TAG, "IMU chip ID mismatch: 0x%02X (expected 0x%02X)", chip_id, IMU_CHIP_ID);
-            return false;
-        }
-        ESP_LOGI(TAG, "IMU chip ID: 0x%02X ✓", chip_id);
-
-        // Little-Endian + auto-increment
-        ESP_ERROR_CHECK(WriteReg(QMI_REG_CTRL1, 0x40));
-
-        // Accel config
-        uint8_t ctrl2 = (IMU_ACCEL_RANGE & 0x70) | (IMU_ACCEL_ODR & 0x0F);
-        ESP_ERROR_CHECK(WriteReg(QMI_REG_CTRL2, ctrl2));
-
-        // Gyro config
-        uint8_t ctrl3 = (IMU_GYRO_RANGE & 0x70) | (IMU_GYRO_ODR & 0x0F);
-        ESP_ERROR_CHECK(WriteReg(QMI_REG_CTRL3, ctrl3));
-
-        // Enable accel+gyro
-        ESP_ERROR_CHECK(WriteReg(QMI_REG_CTRL7, 0x03));
-
-        vTaskDelay(pdMS_TO_TICKS(50));
-        initialized_ = true;
-        ESP_LOGI(TAG, "IMU initialized OK");
-        return true;
-    }
-    
-    bool Read(ImuData* data) {
-        if (!initialized_) return false;
-        
-        // Read status to latch data
-        uint8_t status;
-        ReadReg(QMI_REG_STATUS0, &status);
-        
-        // Read 12 bytes: accel (6) + gyro (6)
-        uint8_t buf[12];
-        if (ReadRegs(QMI_REG_AX_L, buf, 12) != ESP_OK) {
-            return false;
-        }
-        
-        // Combine bytes (little-endian)
-        int16_t raw_ax = (int16_t)((buf[1] << 8) | buf[0]);
-        int16_t raw_ay = (int16_t)((buf[3] << 8) | buf[2]);
-        int16_t raw_az = (int16_t)((buf[5] << 8) | buf[4]);
-        int16_t raw_gx = (int16_t)((buf[7] << 8) | buf[6]);
-        int16_t raw_gy = (int16_t)((buf[9] << 8) | buf[8]);
-        int16_t raw_gz = (int16_t)((buf[11] << 8) | buf[10]);
-        
-        data->accel_x = AccelToMs2(raw_ax);
-        data->accel_y = AccelToMs2(raw_ay);
-        data->accel_z = AccelToMs2(raw_az);
-        data->gyro_x = GyroToDps(raw_gx);
-        data->gyro_y = GyroToDps(raw_gy);
-        data->gyro_z = GyroToDps(raw_gz);
-        data->accel_magnitude = sqrtf(data->accel_x * data->accel_x + 
-                                       data->accel_y * data->accel_y + 
-                                       data->accel_z * data->accel_z);
-        return true;
-    }
-    
-    bool IsInitialized() const { return initialized_; }
-};
-
-// ─────────────────────────────────────────────────────────────
-// Gyro Balance Controller Class
-// ─────────────────────────────────────────────────────────────
-class GyroBalanceController {
-private:
-    bool enabled_ = false;
-    float accumulated_angle_ = 0.0f;
-    float last_correction_ = 0.0f;
-    uint32_t last_update_time_ = 0;
-    
-    // Toggle detection state machine
-    enum ToggleState { IDLE, FIRST_ROTATION, WAITING_REVERSE };
-    ToggleState toggle_state_ = IDLE;
-    bool first_rotation_positive_ = false;
-    uint32_t first_rotation_time_ = 0;
-    uint32_t last_toggle_time_ = 0;
-    
-    uint16_t CalculateDynamicSpeed(float angle_delta) {
-        float abs_delta = fabsf(angle_delta);
-        if (abs_delta < 0.5f) {
-            return GYRO_BALANCE_SPEED_MIN;
-        }
-        
-        float normalized = abs_delta / GYRO_BALANCE_SPEED_THRESHOLD;
-        if (normalized > 1.0f) normalized = 1.0f;
-        
-        // Apply power curve to bias toward slower speeds
-        float curved = powf(normalized, GYRO_BALANCE_SPEED_CURVE);
-        
-        uint16_t speed = GYRO_BALANCE_SPEED_MIN + 
-                        (uint16_t)(curved * (GYRO_BALANCE_SPEED_MAX - GYRO_BALANCE_SPEED_MIN));
-        
-        if (speed > GYRO_BALANCE_SPEED_MAX) speed = GYRO_BALANCE_SPEED_MAX;
-        return speed;
-    }
-    
-public:
-    bool ProcessToggle(float gyro_x) {
-        uint32_t now = xTaskGetTickCount() * portTICK_PERIOD_MS;
-        
-        // Cooldown check
-        if ((now - last_toggle_time_) < GYRO_BALANCE_TOGGLE_COOLDOWN_MS) {
-            return false;
-        }
-        
-        bool toggled = false;
-        
-        switch (toggle_state_) {
-            case IDLE:
-                if (fabsf(gyro_x) > GYRO_BALANCE_TOGGLE_THRESHOLD) {
-                    toggle_state_ = FIRST_ROTATION;
-                    first_rotation_positive_ = (gyro_x > 0);
-                    first_rotation_time_ = now;
-                    ESP_LOGI("GyroBalance", "Toggle: First rotation detected (positive=%d)", 
-                             first_rotation_positive_);
-                }
-                break;
-                
-            case FIRST_ROTATION:
-                if ((now - first_rotation_time_) > GYRO_BALANCE_TOGGLE_WINDOW_MS) {
-                    toggle_state_ = IDLE;
-                    ESP_LOGI("GyroBalance", "Toggle: Timed out waiting for reversal");
-                } else if (fabsf(gyro_x) < GYRO_BALANCE_TOGGLE_THRESHOLD * 0.5f) {
-                    toggle_state_ = WAITING_REVERSE;
-                    ESP_LOGI("GyroBalance", "Toggle: Waiting for reverse rotation");
-                }
-                break;
-                
-            case WAITING_REVERSE:
-                if ((now - first_rotation_time_) > GYRO_BALANCE_TOGGLE_WINDOW_MS) {
-                    toggle_state_ = IDLE;
-                    ESP_LOGI("GyroBalance", "Toggle: Timed out waiting for reversal");
-                } else if (fabsf(gyro_x) > GYRO_BALANCE_TOGGLE_THRESHOLD) {
-                    bool current_positive = (gyro_x > 0);
-                    if (current_positive != first_rotation_positive_) {
-                        // Toggle detected!
-                        enabled_ = !enabled_;
-                        toggled = true;
-                        last_toggle_time_ = now;
-                        toggle_state_ = IDLE;
-                        
-                        // Reset balance state on toggle
-                        accumulated_angle_ = 0.0f;
-                        last_correction_ = 0.0f;
-                        
-                        ESP_LOGI("GyroBalance", "TOGGLE! Balance mode: %s", 
-                                 enabled_ ? "ENABLED" : "DISABLED");
-                    } else {
-                        toggle_state_ = IDLE;
-                    }
-                }
-                break;
-        }
-        
-        return toggled;
-    }
-    
-    struct BalanceResult {
-        float front_offset;
-        float back_offset;
-        uint16_t speed;
-    };
-    
-    BalanceResult Calculate(float gyro_y, float dt_sec) {
-        BalanceResult result = {0.0f, 0.0f, GYRO_BALANCE_SPEED_MIN};
-        
-        if (!enabled_) return result;
-        
-        // Apply deadzone
-        float filtered_gyro = gyro_y;
-        if (fabsf(filtered_gyro) < GYRO_BALANCE_DEADZONE) {
-            filtered_gyro = 0.0f;
-        }
-        
-        // Integrate with smoothing
-        float raw_integration = filtered_gyro * dt_sec;
-        accumulated_angle_ += raw_integration * GYRO_BALANCE_SMOOTHING;
-        
-        // Apply decay to prevent drift
-        accumulated_angle_ *= GYRO_BALANCE_DECAY;
-        
-        // Calculate correction
-        float correction = accumulated_angle_ * GYRO_BALANCE_GAIN;
-        
-        // Clamp correction
-        if (correction > GYRO_BALANCE_MAX_CORRECTION) correction = GYRO_BALANCE_MAX_CORRECTION;
-        if (correction < -GYRO_BALANCE_MAX_CORRECTION) correction = -GYRO_BALANCE_MAX_CORRECTION;
-        
-        // Calculate dynamic speed based on change in correction
-        float correction_delta = correction - last_correction_;
-        result.speed = CalculateDynamicSpeed(correction_delta);
-        last_correction_ = correction;
-        
-        // Apply to leg groups (front legs move opposite to back legs)
-        result.front_offset = correction;
-        result.back_offset = -correction;
-        
-        return result;
-    }
-    
-    void Enable(bool enable) { 
-        enabled_ = enable;
-        if (!enable) {
-            accumulated_angle_ = 0.0f;
-            last_correction_ = 0.0f;
-        }
-    }
-    bool IsEnabled() const { return enabled_; }
-    void Reset() { 
-        accumulated_angle_ = 0.0f; 
-        last_correction_ = 0.0f;
-    }
-};
-
-// ─────────────────────────────────────────────────────────────
-// Servo Control Class
-// ─────────────────────────────────────────────────────────────
-class ServoController {
-private:
-    int global_servo_speed = 4095;
-    bool is_flipped = false;
-    
-    struct ServoState {
-        float last_unwrapped_hw;
-    };
-    
-    ServoState servo_states[4] = {
-        {NEUTRAL_FL},
-        {360.0f - NEUTRAL_FR},
-        {NEUTRAL_BL},
-        {360.0f - NEUTRAL_BR}
-    };
-    
-    struct {
-        float fl, fr, bl, br;
-    } continuous_pos = {NEUTRAL_FL, NEUTRAL_FR, NEUTRAL_BL, NEUTRAL_BR};
-
-    static inline float wrap_0_360(float a) {
-        float r = fmodf(a, 360.0f);
-        if (r < 0) r += 360.0f;
-        return r;
-    }
-
-    static inline uint16_t angle_to_position(float angle_0_360) {
-        if (angle_0_360 < 0) angle_0_360 = wrap_0_360(angle_0_360);
-        if (angle_0_360 >= 360.0f) angle_0_360 = wrap_0_360(angle_0_360);
-        return (uint16_t)lroundf(angle_0_360 * 4095.0f / 360.0f);
-    }
-
-    static inline float unwrap_to_nearest(float current, float target) {
-        float k = roundf((current - target) / 360.0f);
-        return target + 360.0f * k;
-    }
-
-    float map_target_to_hw_unwrapped(float target_continuous, bool reverse, float last_unwrapped_hw) {
-        float t = target_continuous;
-        if (reverse) t = 360.0f - t;
-        return unwrap_to_nearest(last_unwrapped_hw, t);
-    }
-
-    static uint8_t sts_checksum(uint8_t *buf, int len) {
-        uint8_t sum = 0;
-        for (int i = 2; i < len - 1; i++) sum += buf[i];
-        return (uint8_t)(~sum);
-    }
-
-    void sts_send_packet(uint8_t id, uint8_t cmd, uint8_t *params, int param_len) {
-        uint8_t packet[128];
-        packet[0] = STS_FRAME_HEADER;
-        packet[1] = STS_FRAME_HEADER;
-        packet[2] = id;
-        packet[3] = param_len + 2;
-        packet[4] = cmd;
-        if (params && param_len > 0) memcpy(&packet[5], params, param_len);
-        
-        int total_len = 5 + param_len + 1;
-        packet[total_len - 1] = sts_checksum(packet, total_len);
-
-        gpio_set_level(SERVO_TXEN_PIN, 1);
-        uart_flush(SERVO_UART_NUM);
-        uart_write_bytes(SERVO_UART_NUM, packet, total_len);
-        uart_wait_tx_done(SERVO_UART_NUM, pdMS_TO_TICKS(50));
-        gpio_set_level(SERVO_TXEN_PIN, 0);
-    }
-
-    void sts_enable_torque(uint8_t id, bool enable) {
-        uint8_t params[2];
-        params[0] = STS_TORQUE_ENABLE;
-        params[1] = enable ? 1 : 0;
-        sts_send_packet(id, STS_WRITE, params, 2);
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
-
-    void sts_sync_write_positions(uint8_t *ids, float *angles_0_360, uint8_t num_servos, uint16_t speed) {
-        uint8_t params[128];
-        params[0] = STS_GOAL_POSITION_L;
-        params[1] = 6;
-
-        int idx = 2;
-        for (int i = 0; i < num_servos; i++) {
-            float a = wrap_0_360(angles_0_360[i]);
-            uint16_t position = angle_to_position(a);
-
-            params[idx++] = ids[i];
-            params[idx++] = position & 0xFF;
-            params[idx++] = (position >> 8) & 0xFF;
-            params[idx++] = 0x00;
-            params[idx++] = 0x00;
-            params[idx++] = speed & 0xFF;
-            params[idx++] = (speed >> 8) & 0xFF;
-        }
-
-        sts_send_packet(STS_BROADCAST_ID, STS_SYNC_WRITE, params, idx);
-        vTaskDelay(pdMS_TO_TICKS(5));
-    }
-
-    void servo_write_all(float fl, float fr, float bl, float br, uint16_t speed) {
-        uint8_t ids[] = {SERVO_FL, SERVO_FR, SERVO_BL, SERVO_BR};
-
-        continuous_pos.fl = fl;
-        continuous_pos.fr = fr;
-        continuous_pos.bl = bl;
-        continuous_pos.br = br;
-
-        float unwrapped_hw[4];
-        unwrapped_hw[0] = map_target_to_hw_unwrapped(fl, false, servo_states[0].last_unwrapped_hw);
-        unwrapped_hw[1] = map_target_to_hw_unwrapped(fr, true,  servo_states[1].last_unwrapped_hw);
-        unwrapped_hw[2] = map_target_to_hw_unwrapped(bl, false, servo_states[2].last_unwrapped_hw);
-        unwrapped_hw[3] = map_target_to_hw_unwrapped(br, true,  servo_states[3].last_unwrapped_hw);
-
-        for (int i = 0; i < 4; i++) servo_states[i].last_unwrapped_hw = unwrapped_hw[i];
-
-        float hw_wrapped[4] = {
-            wrap_0_360(unwrapped_hw[0]),
-            wrap_0_360(unwrapped_hw[1]),
-            wrap_0_360(unwrapped_hw[2]),
-            wrap_0_360(unwrapped_hw[3]),
-        };
-
-        sts_sync_write_positions(ids, hw_wrapped, 4, speed);
-    }
-
-public:
-    void Initialize() {
-        ESP_LOGI(TAG, "Initializing servo controller (robot dog inside HeySanta)...");
-        
-        // Configure TX enable pin
-        gpio_config_t io_conf = {
-            .pin_bit_mask = (1ULL << SERVO_TXEN_PIN),
-            .mode = GPIO_MODE_OUTPUT,
-            .pull_up_en = GPIO_PULLUP_DISABLE,
-            .pull_down_en = GPIO_PULLDOWN_DISABLE,
-            .intr_type = GPIO_INTR_DISABLE,
-        };
-        gpio_config(&io_conf);
-        gpio_set_level(SERVO_TXEN_PIN, 0);
-
-        // Configure UART
-        uart_config_t uart_config = {
-            .baud_rate = SERVO_BAUD_RATE,
-            .data_bits = UART_DATA_8_BITS,
-            .parity = UART_PARITY_DISABLE,
-            .stop_bits = UART_STOP_BITS_1,
-            .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
-            .source_clk = UART_SCLK_DEFAULT,
-        };
-
-        ESP_ERROR_CHECK(uart_driver_install(SERVO_UART_NUM, 2048, 2048, 0, NULL, 0));
-        ESP_ERROR_CHECK(uart_param_config(SERVO_UART_NUM, &uart_config));
-        ESP_ERROR_CHECK(uart_set_pin(SERVO_UART_NUM, SERVO_TX_PIN, SERVO_RX_PIN,
-                                     UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
-
-        vTaskDelay(pdMS_TO_TICKS(500));
-
-        // Enable torque on all servos
-        ESP_LOGI(TAG, "Enabling servo torque...");
-        for (uint8_t id = 1; id <= 4; id++) {
-            sts_enable_torque(id, true);
-            vTaskDelay(pdMS_TO_TICKS(50));
-        }
-
-        MoveInit();
-    }
-
-    void MoveInit() {
-        ESP_LOGI(TAG, "Dog: Moving to neutral position");
-        continuous_pos.fl = NEUTRAL_FL;
-        continuous_pos.fr = NEUTRAL_FR;
-        continuous_pos.bl = NEUTRAL_BL;
-        continuous_pos.br = NEUTRAL_BR;
-
-        servo_states[0].last_unwrapped_hw = NEUTRAL_FL;
-        servo_states[1].last_unwrapped_hw = 360.0f - NEUTRAL_FR;
-        servo_states[2].last_unwrapped_hw = NEUTRAL_BL;
-        servo_states[3].last_unwrapped_hw = 360.0f - NEUTRAL_BR;
-        
-        servo_write_all(NEUTRAL_FL, NEUTRAL_FR, NEUTRAL_BL, NEUTRAL_BR, (uint16_t)global_servo_speed);
-        vTaskDelay(pdMS_TO_TICKS(500));
-    }
-
-    void MoveReset() {
-        ESP_LOGI(TAG, "Dog: Resetting to neutral");
-        servo_write_all(NEUTRAL_FL, NEUTRAL_FR, NEUTRAL_BL, NEUTRAL_BR, (uint16_t)global_servo_speed);
-        is_flipped = false;
-        vTaskDelay(pdMS_TO_TICKS(1000));
-    }
-
-    // Calculate dynamic speed based on movement distance
-    uint16_t CalculateStanceSpeed(float fl, float fr, float bl, float br) {
-        float max_delta = 0.0f;
-        float deltas[4] = {
-            fabsf(NEUTRAL_FL - fl),
-            fabsf(NEUTRAL_FR - fr),
-            fabsf(NEUTRAL_BL - bl),
-            fabsf(NEUTRAL_BR - br)
-        };
-        
-        for (int i = 0; i < 4; i++) {
-            if (deltas[i] > max_delta) max_delta = deltas[i];
-        }
-        
-        // Map delta to speed: small delta = slow, large delta = fast
-        const float min_delta = 5.0f;
-        const float max_delta_threshold = 60.0f;
-        const uint16_t min_speed = 200;
-        const uint16_t max_speed = 2000;
-        
-        if (max_delta < min_delta) return min_speed;
-        if (max_delta > max_delta_threshold) return max_speed;
-        
-        float normalized = (max_delta - min_delta) / (max_delta_threshold - min_delta);
-        return min_speed + (uint16_t)(normalized * (max_speed - min_speed));
-    }
-
-    void MoveToStanceSmooth() {
-        ESP_LOGI(TAG, "Dog: Moving to stance (smooth)");
-        
-        // Calculate dynamic speed based on current positions
-        uint16_t speed = CalculateStanceSpeed(
-            continuous_pos.fl, continuous_pos.fr,
-            continuous_pos.bl, continuous_pos.br
-        );
-        
-        servo_write_all(NEUTRAL_FL, NEUTRAL_FR, NEUTRAL_BL, NEUTRAL_BR, speed);
-    }
-
-    // Apply balance correction to current stance
-    void ApplyBalance(float front_offset, float back_offset, uint16_t speed) {
-        float fl = NEUTRAL_FL + front_offset;
-        float fr = NEUTRAL_FR + front_offset;
-        float bl = NEUTRAL_BL + back_offset;
-        float br = NEUTRAL_BR + back_offset;
-        
-        servo_write_all(fl, fr, bl, br, speed);
-    }
-
-    // Get current positions for balance calculations
-    void GetCurrentPositions(float* fl, float* fr, float* bl, float* br) {
-        *fl = continuous_pos.fl;
-        *fr = continuous_pos.fr;
-        *bl = continuous_pos.bl;
-        *br = continuous_pos.br;
-    }
-
-    void WalkForward(int loops = 6) {
-        ESP_LOGI(TAG, "Dog: >>> DEMO WALK (6-keyframe) <<<");
-        // New 6-keyframe walk animation from walk_forward_reaction.c
-        // Format: {FL, FR, BL, BR, speed, delay_ms}
-        struct WalkKeyframe {
-            float fl, fr, bl, br;
-            uint16_t speed;
-            uint16_t delay_ms;
-        };
-        
-        WalkKeyframe keyframes[] = {
-            {55,  110, 250, 300, 1600, 150},
-            {95,  80,  280, 255, 1050, 150},
-            {90,  90,  270, 270, 1300, 75},
-            {110, 55,  300, 250, 1600, 150},
-            {80,  95,  255, 280, 950,  150},
-            {90,  90,  270, 270, 700,  75}
-        };
-        const int num_keyframes = 6;
-
-        for (int loop = 0; loop < loops; loop++) {
-            for (int i = 0; i < num_keyframes; i++) {
-                servo_write_all(keyframes[i].fl, keyframes[i].fr, 
-                               keyframes[i].bl, keyframes[i].br, 
-                               keyframes[i].speed);
-                vTaskDelay(keyframes[i].delay_ms + 1 / portTICK_PERIOD_MS);
-            }
-        }
-        MoveReset();
-    }
-
-    void TurnLeft(int loops = 2) {
-        ESP_LOGI(TAG, "Dog: >>> TURN LEFT <<<");
-        float FL_angles[] = {65, 65, 115, 65};
-        float FR_angles[] = {65, 65, 65, 115};
-        float BL_angles[] = {295, 245, 245, 245};
-        float BR_angles[] = {245, 295, 245, 245};
-        uint16_t speeds[] = {700, 700, 700, 700};
-        uint16_t delays_ms[] = {200, 200, 200, 200};
-
-        for (int loop = 0; loop < loops; loop++) {
-            for (int i = 0; i < 4; i++) {
-                servo_write_all(FL_angles[i], FR_angles[i], BL_angles[i], BR_angles[i], speeds[i]);
-                vTaskDelay(delays_ms[i] / portTICK_PERIOD_MS);
-            }
-        }
-        MoveReset();
-    }
-
-    void TurnRight(int loops = 2) {
-        ESP_LOGI(TAG, "Dog: >>> TURN RIGHT <<<");
-        float FL_angles[] = {65, 65, 65, 115};
-        float FR_angles[] = {65, 65, 115, 65};
-        float BL_angles[] = {245, 295, 245, 245};
-        float BR_angles[] = {295, 245, 245, 245};
-        uint16_t speeds[] = {700, 700, 700, 700};
-        uint16_t delays_ms[] = {200, 200, 200, 200};
-
-        for (int loop = 0; loop < loops; loop++) {
-            for (int i = 0; i < 4; i++) {
-                servo_write_all(FL_angles[i], FR_angles[i], BL_angles[i], BR_angles[i], speeds[i]);
-                vTaskDelay(delays_ms[i] / portTICK_PERIOD_MS);
-            }
-        }
-        MoveReset();
-    }
-
-    void BackFlip() {
-        ESP_LOGI(TAG, "Dog: >>> BACKFLIP <<<");
-        float FL_angles[] = {80, 50, 20, 260};
-        float FR_angles[] = {80, 50, 20, 260};
-        float BL_angles[] = {260, 275, 230, 80};
-        float BR_angles[] = {260, 275, 230, 80};
-        uint16_t speeds[] = {4095, 4095, 4095, 4095};
-        uint16_t delays_ms[] = {64, 204, 204, 204};
-
-        for (int i = 0; i < 4; i++) {
-            servo_write_all(FL_angles[i], FR_angles[i], BL_angles[i], BR_angles[i], speeds[i]);
-            vTaskDelay(delays_ms[i] / portTICK_PERIOD_MS);
-        }
-        MoveReset();
-    }
-
-    void BackFlipReverse() {
-        ESP_LOGI(TAG, "Dog: >>> BACKFLIP REVERSE <<<");
-        float FL_angles[] = {260, 310, 280, 80};
-        float FR_angles[] = {260, 310, 280, 80};
-        float BL_angles[] = {80, 85, 30, 260};
-        float BR_angles[] = {80, 85, 30, 260};
-        uint16_t speeds[] = {4095, 4095, 4095, 4095};
-        uint16_t delays_ms[] = {64, 204, 204, 204};
-
-        for (int i = 0; i < 4; i++) {
-            servo_write_all(FL_angles[i], FR_angles[i], BL_angles[i], BR_angles[i], speeds[i]);
-            vTaskDelay(delays_ms[i] / portTICK_PERIOD_MS);
-        }
-        MoveReset();
-    }
-
-    void Pounce() {
-        ESP_LOGI(TAG, "Dog: >>> POUNCE <<<");
-        float FL_angles[] = {90, 80, 140, 90};
-        float FR_angles[] = {90, 80, 140, 90};
-        float BL_angles[] = {270, 290, 230, 270};
-        float BR_angles[] = {270, 290, 230, 270};
-        uint16_t speeds[] = {4095, 4095, 4095, 4095};
-        uint16_t delays_ms[] = {107, 213, 265, 160};
-
-        for (int i = 0; i < 4; i++) {
-            servo_write_all(FL_angles[i], FR_angles[i], BL_angles[i], BR_angles[i], speeds[i]);
-            vTaskDelay(delays_ms[i] / portTICK_PERIOD_MS);
-        }
-        MoveReset();
-    }
-
-};
-
-// ─────────────────────────────────────────────────────────────
-// HeySantaCodec (unchanged)
-// ─────────────────────────────────────────────────────────────
-class HeySantaCodec : public SantaAudioCodec  {
+class HeySantaCodec : public SantaAudioCodec {
 public:
     HeySantaCodec(i2c_master_bus_handle_t i2c_bus, int input_sample_rate, int output_sample_rate,
     gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout, gpio_num_t din, uint8_t es7210_addr, bool input_reference)
@@ -786,166 +57,312 @@ public:
     }
 };
 
-// ─────────────────────────────────────────────────────────────
-// HeySantaBoard (with robot dog inside!)
-// ─────────────────────────────────────────────────────────────
 class HeySantaBoard : public WifiBoard {
 private:
     i2c_master_bus_handle_t i2c_bus_;
-    i2c_master_dev_handle_t imu_device_ = nullptr;
     Button boot_button_;
     Button wake_button_;
     anim::EmojiWidget* display_ = nullptr;
-    Esp32Camera* camera_;
-    ServoController servo_controller_;
-    ImuController imu_controller_;
-    GyroBalanceController gyro_balance_;
-    TaskHandle_t imu_task_handle_ = nullptr;
-    bool imu_task_running_ = false;
-    uint32_t last_imu_time_ = 0;
+    Esp32Camera* camera_ = nullptr;
+    bool camera_ok_ = false;
+    std::atomic<bool> shaking_{false};
+    std::atomic<bool> shake_task_running_{false};
+    TaskHandle_t shake_task_ = nullptr;
 
-    static void ImuTaskWrapper(void* param) {
-        static_cast<HeySantaBoard*>(param)->ImuTask();
+    void Initialize_Motor(void) {
+        ledc_timer_config_t ledc_timer = {
+            .speed_mode       = LEDC_MODE,
+            .duty_resolution  = LEDC_DUTY_RES,
+            .timer_num        = LEDC_TIMER,
+            .freq_hz          = LEDC_FREQUENCY,
+            .clk_cfg          = LEDC_AUTO_CLK
+        };
+        ESP_ERROR_CHECK(ledc_timer_config(&ledc_timer));
+
+        const uint8_t motor_ledc_channel[LEDC_CHANNEL_COUNT] = {LEDC_M1_CHANNEL_A, LEDC_M1_CHANNEL_B, LEDC_M2_CHANNEL_A, LEDC_M2_CHANNEL_B};
+        const int32_t ledc_channel_pins[LEDC_CHANNEL_COUNT] = {LEDC_M1_CHANNEL_A_IO, LEDC_M1_CHANNEL_B_IO, LEDC_M2_CHANNEL_A_IO, LEDC_M2_CHANNEL_B_IO};
+        for (int i = 0; i < LEDC_CHANNEL_COUNT; i++) {
+            ledc_channel_config_t ledc_channel = {
+                .gpio_num       = ledc_channel_pins[i],
+                .speed_mode     = LEDC_MODE,
+                .channel        = (ledc_channel_t)motor_ledc_channel[i],
+                .intr_type      = LEDC_INTR_DISABLE,
+                .timer_sel      = LEDC_TIMER,
+                .duty           = 0,
+                .hpoint         = 0
+            };
+            ESP_ERROR_CHECK(ledc_channel_config(&ledc_channel));
+        }
     }
 
-    void ImuTask() {
-        ESP_LOGI(TAG, "IMU monitoring task started");
-        const TickType_t interval = pdMS_TO_TICKS(IMU_UPDATE_INTERVAL_MS);
-        ImuData imu_data;
-        
-        while (imu_task_running_) {
-            if (imu_controller_.Read(&imu_data)) {
-                uint32_t now = xTaskGetTickCount() * portTICK_PERIOD_MS;
-                float dt = (now - last_imu_time_) / 1000.0f;
-                if (dt <= 0.0f || dt > 1.0f) dt = 0.05f;  // Sanity check
-                last_imu_time_ = now;
-                
-                // Process toggle gesture (X-axis rotation)
-                gyro_balance_.ProcessToggle(imu_data.gyro_x);
-                
-                // If balance is enabled, apply corrections
-                if (gyro_balance_.IsEnabled()) {
-                    auto result = gyro_balance_.Calculate(imu_data.gyro_y, dt);
-                    servo_controller_.ApplyBalance(result.front_offset, result.back_offset, result.speed);
-                }
-            }
-            vTaskDelay(interval);
+    static void set_motor_A_speed(int speed) {
+        if (speed >= 0) {
+            uint32_t m1a_duty = (uint32_t)((speed * m1_coefficient * 8192) / 100);
+            ESP_ERROR_CHECK(ledc_set_duty(LEDC_MODE, LEDC_M1_CHANNEL_A, m1a_duty));
+            ESP_ERROR_CHECK(ledc_update_duty(LEDC_MODE, LEDC_M1_CHANNEL_A));
+            ESP_ERROR_CHECK(ledc_set_duty(LEDC_MODE, LEDC_M1_CHANNEL_B, 0));
+            ESP_ERROR_CHECK(ledc_update_duty(LEDC_MODE, LEDC_M1_CHANNEL_B));
+        } else {
+            uint32_t m1b_duty = (uint32_t)((-speed * m1_coefficient * 8192) / 100);
+            ESP_ERROR_CHECK(ledc_set_duty(LEDC_MODE, LEDC_M1_CHANNEL_A, 0));
+            ESP_ERROR_CHECK(ledc_update_duty(LEDC_MODE, LEDC_M1_CHANNEL_A));
+            ESP_ERROR_CHECK(ledc_set_duty(LEDC_MODE, LEDC_M1_CHANNEL_B, m1b_duty));
+            ESP_ERROR_CHECK(ledc_update_duty(LEDC_MODE, LEDC_M1_CHANNEL_B));
         }
-        
-        ESP_LOGI(TAG, "IMU monitoring task stopped");
-        vTaskDelete(NULL);
+    }
+
+    static void set_motor_B_speed(int speed) {
+        if (speed >= 0) {
+            uint32_t m2a_duty = (uint32_t)((speed * m2_coefficient * 8192) / 100);
+            ESP_ERROR_CHECK(ledc_set_duty(LEDC_MODE, LEDC_M2_CHANNEL_A, m2a_duty));
+            ESP_ERROR_CHECK(ledc_update_duty(LEDC_MODE, LEDC_M2_CHANNEL_A));
+            ESP_ERROR_CHECK(ledc_set_duty(LEDC_MODE, LEDC_M2_CHANNEL_B, 0));
+            ESP_ERROR_CHECK(ledc_update_duty(LEDC_MODE, LEDC_M2_CHANNEL_B));
+        } else {
+            uint32_t m2b_duty = (uint32_t)((-speed * m2_coefficient * 8192) / 100);
+            ESP_ERROR_CHECK(ledc_set_duty(LEDC_MODE, LEDC_M2_CHANNEL_A, 0));
+            ESP_ERROR_CHECK(ledc_update_duty(LEDC_MODE, LEDC_M2_CHANNEL_A));
+            ESP_ERROR_CHECK(ledc_set_duty(LEDC_MODE, LEDC_M2_CHANNEL_B, m2b_duty));
+            ESP_ERROR_CHECK(ledc_update_duty(LEDC_MODE, LEDC_M2_CHANNEL_B));
+        }
+    }
+
+    // motor: 1 head, 2 hip; mode: 0 slow, 1 mid, 2 fast; dir: 1 forward, -1 backward
+    void movement_type(int motor, uint32_t mode, int dir) {
+        int speed_head[3] = {87, 93, 100};
+        int speed_hip[3] = {90, 95, 100};
+        int speed;
+        if (motor == 1) {
+            speed = dir == 1 ? speed_head[mode] : -speed_head[mode];
+            ESP_LOGI(TAG, "Setting head speed to %d", speed);
+            set_motor_A_speed(speed);
+        } else {
+            speed = dir == 1 ? speed_hip[mode] : -speed_hip[mode];
+            ESP_LOGI(TAG, "Setting hip speed to %d", speed);
+            if (speed < 0) {
+                speed = abs(speed);
+                int step = speed / 4;
+                for (int i = 1; i <= 4; i++) {
+                    set_motor_B_speed(speed);  // ease off to avoid a sudden jerk
+                    speed -= step;
+                    vTaskDelay(25 / portTICK_PERIOD_MS);
+                }
+                set_motor_B_speed(0);
+            } else {
+                set_motor_B_speed(speed);
+            }
+        }
+    }
+
+    void SetHeadSpeed(int speed) {
+        ESP_LOGI(TAG, "Setting head speed to %d", speed);
+        set_motor_A_speed(speed);
+    }
+
+    void SetHipSpeed(int speed) {
+        ESP_LOGI(TAG, "Setting hip speed to %d", speed);
+        set_motor_B_speed(speed);
+    }
+
+    uint32_t unbiasedRandom3() {
+        uint32_t r;
+        const uint32_t upper_bound = 0xFFFFFFFF - (0xFFFFFFFF % 3);
+        do {
+            r = esp_random();
+        } while (r >= upper_bound);
+        return r % 3;
+    }
+
+    uint32_t unbiasedRandomRange(int min, int max) {
+        uint32_t range = max - min + 1;
+        uint32_t upper_bound = 0xFFFFFFFF - (0xFFFFFFFF % range);
+        uint32_t r;
+        do {
+            r = esp_random();
+        } while (r >= upper_bound);
+        return min + (r % range);
+    }
+
+    // Stop a running head shake and wait for its task to let go of the head motor.
+    void StopShakeAndWait() {
+        shaking_ = false;
+        for (int i = 0; i < 20 && shake_task_running_; i++) {
+            vTaskDelay(pdMS_TO_TICKS(kShakeHalfCycleMs / 2));
+        }
+    }
+
+    void dance() {
+        StopShakeAndWait();
+        for (int i = 1; i <= 3; i++) {
+            uint32_t head_mode = unbiasedRandom3();
+            uint32_t hip_mode = unbiasedRandom3();
+            movement_type(1, head_mode, 1);
+            vTaskDelay(unbiasedRandomRange(1500, 5000) / portTICK_PERIOD_MS);
+            set_motor_A_speed(0);
+            vTaskDelay(unbiasedRandomRange(150, 1000) / portTICK_PERIOD_MS);
+            for (int j = 0; j < 3; j++) {
+                movement_type(2, hip_mode, 1);
+                vTaskDelay(150 / portTICK_PERIOD_MS);
+                movement_type(2, hip_mode, -1);
+                vTaskDelay(150 / portTICK_PERIOD_MS);
+            }
+            set_motor_B_speed(0);
+        }
+    }
+
+    void HeadShakeOnly() {
+        StopShakeAndWait();
+        ESP_LOGI(TAG, "Head shake (on/off mode)!");
+        for (int i = 0; i < 50; i++) {
+            set_motor_A_speed(100);
+            vTaskDelay(kShakeHalfCycleMs / portTICK_PERIOD_MS);
+            set_motor_A_speed(-100);
+            vTaskDelay(kShakeHalfCycleMs / portTICK_PERIOD_MS);
+        }
+        SetHeadSpeed(0);
+        ESP_LOGI(TAG, "Head shake complete!");
+    }
+
+    // One persistent task, stack and TCB in PSRAM, woken by a notification: starting a shake
+    // allocates no internal RAM (internal RAM is tight with the always-on wake word AFE).
+    static void ShakeTaskEntry(void* arg) {
+        auto* self = static_cast<HeySantaBoard*>(arg);
+        for (;;) {
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            self->ShakeRun();
+        }
+    }
+
+    void ShakeRun() {
+        if (!shaking_) {
+            shake_task_running_ = false;
+            return;
+        }
+        ESP_LOGI(TAG, "Head shake starting - will shake until manually stopped or timeout");
+        int cycles = 0;
+        while (shaking_ && cycles < kShakeMaxCycles) {
+            set_motor_A_speed(100);
+            vTaskDelay(kShakeHalfCycleMs / portTICK_PERIOD_MS);
+            set_motor_A_speed(-100);
+            vTaskDelay(kShakeHalfCycleMs / portTICK_PERIOD_MS);
+            cycles++;
+        }
+        set_motor_A_speed(0);
+        if (cycles >= kShakeMaxCycles) {
+            // Timed out. A manual stop has already cleared shaking_; leaving it alone
+            // otherwise keeps a start that raced with the stop (its notification is pending).
+            ESP_LOGI(TAG, "Auto-stopping shake: cycles=%d", cycles);
+            shaking_ = false;
+        }
+        ESP_LOGI(TAG, "Head shake completed");
+        shake_task_running_ = false;
+    }
+
+    void InitializeShakeTask() {
+        if (xTaskCreateWithCaps(ShakeTaskEntry, "head_shake", 3072, this, 4, &shake_task_,
+                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+            ESP_LOGW(TAG, "Could not create head shake task");
+            shake_task_ = nullptr;
+        }
+    }
+
+public:
+    // Safe to call from any task; returns at once.
+    void HeadShake_start() {
+        if (!shake_task_ || shaking_) {
+            return;
+        }
+        shaking_ = true;
+        shake_task_running_ = true;
+        xTaskNotifyGive(shake_task_);
+    }
+
+    // Safe to call from any task; the shake task stops the motor within one half cycle.
+    void HeadShake_requestStop() {
+        shaking_ = false;
+    }
+
+private:
+    void HeadShake_stop() {
+        ESP_LOGI(TAG, "stop Head shake ");
+        StopShakeAndWait();
+        set_motor_A_speed(0);
+    }
+
+    void HipShakeOnly() {
+        StopShakeAndWait();
+        ESP_LOGI(TAG, "Hip shake (on/off mode)!");
+        SetHeadSpeed(0);
+        for (int i = 0; i < 12; i++) {
+            SetHipSpeed(100);
+            vTaskDelay(150 / portTICK_PERIOD_MS);
+            SetHipSpeed(0);
+            vTaskDelay(50 / portTICK_PERIOD_MS);
+            SetHipSpeed(-100);
+            vTaskDelay(150 / portTICK_PERIOD_MS);
+            SetHipSpeed(0);
+            vTaskDelay(50 / portTICK_PERIOD_MS);
+        }
+        SetHipSpeed(0);
+        ESP_LOGI(TAG, "Hip shake complete!");
     }
 
     void InitializeTools() {
         auto& mcp_server = McpServer::GetInstance();
-        
-        // Dog movement tools
-        mcp_server.AddTool("dog.walk", "Make the robot dog walk forward", PropertyList(), 
-            [this](const PropertyList& properties) -> ReturnValue {
-                ESP_LOGI(TAG, "Dog walk command received");
-                servo_controller_.WalkForward(6);
-                return "Dog walked forward";
-            });
-        
-        mcp_server.AddTool("dog.turn_left", "Make the robot dog turn left", PropertyList(), 
-            [this](const PropertyList& properties) -> ReturnValue {
-                ESP_LOGI(TAG, "Dog turn left command received");
-                servo_controller_.TurnLeft(6);
-                return "Dog turned left";
-            });
-        
-        mcp_server.AddTool("dog.turn_right", "Make the robot dog turn right", PropertyList(), 
-            [this](const PropertyList& properties) -> ReturnValue {
-                ESP_LOGI(TAG, "Dog turn right command received");
-                servo_controller_.TurnRight(6);
-                return "Dog turned right";
-            });
-        
-        mcp_server.AddTool("dog.backflip", "Make the robot dog do a backflip", PropertyList(), 
-            [this](const PropertyList& properties) -> ReturnValue {
-                ESP_LOGI(TAG, "Dog backflip command received");
-                servo_controller_.BackFlip();
-                return "Dog did a backflip";
-            });
 
-        mcp_server.AddTool("dog.backflip_reverse", "Make the robot dog do a reverse backflip", PropertyList(), 
-            [this](const PropertyList& properties) -> ReturnValue {
-                ESP_LOGI(TAG, "Dog backflip reverse command received");
-                servo_controller_.BackFlipReverse();
-                return "Dog did a reverse backflip";
-            });
+        mcp_server.AddTool("self.chassis.dance", "跳舞", PropertyList(), [this](const PropertyList& properties) -> ReturnValue {
+            ESP_LOGI(TAG, "Dance command received");
+            dance();
+            return true;
+        });
 
-        mcp_server.AddTool("dog.pounce", "Make the robot dog pounce", PropertyList(), 
-            [this](const PropertyList& properties) -> ReturnValue {
-                ESP_LOGI(TAG, "Dog pounce command received");
-                servo_controller_.Pounce();
-                return "Dog pounced";
-            });
+        mcp_server.AddTool("self_chassis_shake_body", "摇头", PropertyList(), [this](const PropertyList& properties) -> ReturnValue {
+            ESP_LOGI(TAG, "Head shake command received");
+            HeadShakeOnly();
+            return true;
+        });
 
-        mcp_server.AddTool("dog.reset", "Reset the robot dog to neutral position", PropertyList(), 
-            [this](const PropertyList& properties) -> ReturnValue {
-                ESP_LOGI(TAG, "Dog reset command received");
-                servo_controller_.MoveReset();
-                return "Dog reset to neutral";
-            });
+        mcp_server.AddTool("self_chassis_shake_hip", "摇屁股", PropertyList(), [this](const PropertyList& properties) -> ReturnValue {
+            ESP_LOGI(TAG, "Hip shake command received");
+            HipShakeOnly();
+            return true;
+        });
 
-        mcp_server.AddTool("dog.balance_enable", "Enable gyro balance mode - robot will try to keep legs facing ground", PropertyList(), 
-            [this](const PropertyList& properties) -> ReturnValue {
-                ESP_LOGI(TAG, "Balance enable command received");
-                gyro_balance_.Enable(true);
-                return "Gyro balance mode enabled";
-            });
+        mcp_server.AddTool("self_chassis_shake_body_start", "摇头1", PropertyList(), [this](const PropertyList& properties) -> ReturnValue {
+            HeadShake_start();
+            return true;
+        });
 
-        mcp_server.AddTool("dog.balance_disable", "Disable gyro balance mode", PropertyList(), 
-            [this](const PropertyList& properties) -> ReturnValue {
-                ESP_LOGI(TAG, "Balance disable command received");
-                gyro_balance_.Enable(false);
-                servo_controller_.MoveToStanceSmooth();
-                return "Gyro balance mode disabled";
-            });
+        mcp_server.AddTool("self_chassis_shake_body_stop", "摇头2", PropertyList(), [this](const PropertyList& properties) -> ReturnValue {
+            HeadShake_stop();
+            return true;
+        });
 
-        mcp_server.AddTool("dog.balance_status", "Get current gyro balance mode status", PropertyList(), 
-            [this](const PropertyList& properties) -> ReturnValue {
-                bool enabled = gyro_balance_.IsEnabled();
-                bool imu_ok = imu_controller_.IsInitialized();
-                char status[128];
-                snprintf(status, sizeof(status), "Balance mode: %s, IMU: %s", 
-                         enabled ? "ENABLED" : "DISABLED",
-                         imu_ok ? "OK" : "NOT AVAILABLE");
-                return std::string(status);
-            });
-
-        // Audio tool with escaped percent sign
-        mcp_server.AddTool("self.audio.be_quiet", "Make Santa speak more quietly by setting volume to 50%%. Use when user asks Santa to be quiet, silent, or speak softer.", PropertyList(), 
+        mcp_server.AddTool("self.audio.be_quiet", "Make Santa speak more quietly by setting volume to 50%%. Use when user asks Santa to be quiet, silent, or speak softer.", PropertyList(),
             [this](const PropertyList& properties) -> ReturnValue {
                 ESP_LOGI(TAG, "BeQuiet command received - setting volume to 50%%");
-                auto& board = Board::GetInstance();
-                auto codec = board.GetAudioCodec();
+                auto codec = Board::GetInstance().GetAudioCodec();
                 if (codec) {
                     codec->SetOutputVolume(50);
-                    ESP_LOGI(TAG, "Volume set to 50%%");
                     return "Santa will now speak more quietly (volume set to 50%%)";
-                } else {
-                    ESP_LOGW(TAG, "Audio codec not available");
-                    return "Audio codec not available";
                 }
+                ESP_LOGW(TAG, "Audio codec not available");
+                return "Audio codec not available";
             });
 
-        mcp_server.AddTool("self.system.quit", "Quit the application and restart Santa. Use when user says goodbye, wants to end the conversation, or asks Santa to go away.", PropertyList(), 
+        mcp_server.AddTool("self.system.quit", "Quit the application and restart Santa. Use when user says goodbye, wants to end the conversation, or asks Santa to go away.", PropertyList(),
             [this](const PropertyList& properties) -> ReturnValue {
                 ESP_LOGI(TAG, "Quit command received - sending exit command to server");
-                auto& app = Application::GetInstance();
-                app.SendSystemCommand("exit");
+                Application::GetInstance().SendSystemCommand("exit");
                 return "Ho ho ho! Santa is telling the server to end this session. See you soon!";
             });
     }
 
     void InitializeI2c() {
-        // Initialize a single shared I2C bus for camera, audio codec and IMU
         i2c_master_bus_config_t i2c_bus_cfg = {
-            .i2c_port = SHARED_I2C_PORT,
-            .sda_io_num = SHARED_I2C_SDA_PIN,
-            .scl_io_num = SHARED_I2C_SCL_PIN,
+            .i2c_port = (i2c_port_t)1,
+            .sda_io_num = AUDIO_CODEC_I2C_SDA_PIN,
+            .scl_io_num = AUDIO_CODEC_I2C_SCL_PIN,
             .clk_source = I2C_CLK_SRC_DEFAULT,
             .glitch_ignore_cnt = 7,
             .intr_priority = 0,
@@ -955,20 +372,6 @@ private:
             },
         };
         ESP_ERROR_CHECK(i2c_new_master_bus(&i2c_bus_cfg, &i2c_bus_));
-
-        // Add IMU device to shared bus
-        i2c_device_config_t imu_dev_cfg = {
-            .dev_addr_length = I2C_ADDR_BIT_LEN_7,
-            .device_address = IMU_I2C_ADDR,
-            .scl_speed_hz = SHARED_I2C_FREQ_HZ,
-        };
-        esp_err_t r = i2c_master_bus_add_device(i2c_bus_, &imu_dev_cfg, &imu_device_);
-        if (r == ESP_OK) {
-            ESP_LOGI(TAG, "IMU device added @ 0x%02X on shared I2C port %d", IMU_I2C_ADDR, (int)SHARED_I2C_PORT);
-        } else {
-            ESP_LOGW(TAG, "Failed to add IMU device on shared I2C bus: %s", esp_err_to_name(r));
-            imu_device_ = nullptr;
-        }
     }
 
     void InitializeSpi() {
@@ -996,55 +399,44 @@ private:
             if (app.GetDeviceState() == kDeviceStateStarting && !WifiStation::GetInstance().IsConnected()) {
                 ResetWifiConfiguration();
             }
-            
-            if (app.GetDeviceState() == kDeviceStateIdle) {
-                app.PlaySound(Lang::Sounds::P3_ACTIVE);  
-            } else if (app.GetDeviceState() == kDeviceStateListening) {
-                app.PlaySound(Lang::Sounds::P3_DEACTIVATE); 
-            }
-            
             app.ToggleChatState();
         });
     }
 
-    void InitializeSt7735Display() {
-        ESP_LOGI(TAG, "Initializing ST7735 display (160x80)...");
-        
+    void InitializeSt7789Display() {
         esp_lcd_panel_io_handle_t panel_io = nullptr;
         esp_lcd_panel_handle_t panel = nullptr;
-        
+
         esp_lcd_panel_io_spi_config_t io_config = {};
         io_config.cs_gpio_num = GPIO_NUM_NC;
         io_config.dc_gpio_num = GPIO_NUM_39;
-        io_config.spi_mode = DISPLAY_SPI_MODE;
-        io_config.pclk_hz = 20 * 1000 * 1000;
+        io_config.spi_mode = 2;
+        io_config.pclk_hz = 80 * 1000 * 1000;
         io_config.trans_queue_depth = 10;
         io_config.lcd_cmd_bits = 8;
         io_config.lcd_param_bits = 8;
-        
         ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(SPI3_HOST, &io_config, &panel_io));
 
         esp_lcd_panel_dev_config_t panel_config = {};
         panel_config.reset_gpio_num = GPIO_NUM_NC;
-        panel_config.rgb_ele_order = DISPLAY_RGB_ORDER;
+        panel_config.rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB;
         panel_config.bits_per_pixel = 16;
-        panel_config.vendor_config = nullptr;
-        
-        ESP_ERROR_CHECK(esp_lcd_new_panel_st7735(panel_io, &panel_config, &panel));
-        ESP_ERROR_CHECK(esp_lcd_panel_reset(panel));
-        ESP_ERROR_CHECK(esp_lcd_panel_init(panel));
-        ESP_ERROR_CHECK(esp_lcd_panel_set_gap(panel, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y));
-        ESP_ERROR_CHECK(esp_lcd_panel_swap_xy(panel, DISPLAY_SWAP_XY));
-        ESP_ERROR_CHECK(esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y));
-        ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel, DISPLAY_INVERT_COLOR));
-        ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel, true));
-        
-        ESP_LOGI(TAG, "ST7735 display initialized successfully");
+        ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(panel_io, &panel_config, &panel));
+
+        esp_lcd_panel_reset(panel);
+        esp_lcd_panel_init(panel);
+        esp_lcd_panel_invert_color(panel, true);
+        esp_lcd_panel_swap_xy(panel, DISPLAY_SWAP_XY);
+        esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
+        esp_lcd_panel_disp_on_off(panel, true);
+
+        ESP_LOGI(TAG, "Panel handle: %p, Panel IO handle: %p", panel, panel_io);
         display_ = new anim::EmojiWidget(panel, panel_io);
     }
 
     void InitializeCamera() {
         camera_config_t config = {};
+        // Channel 5: channels 0 (backlight) and 1-4 (motors) are taken.
         config.ledc_channel = LEDC_CHANNEL_5;
         config.ledc_timer = LEDC_TIMER_1;
         config.pin_d0 = CAMERA_PIN_D0;
@@ -1061,7 +453,7 @@ private:
         config.pin_href = CAMERA_PIN_HREF;
         config.pin_sccb_sda = -1;
         config.pin_sccb_scl = CAMERA_PIN_SIOC;
-        config.sccb_i2c_port = SHARED_I2C_PORT;  // MUST match shared bus port
+        config.sccb_i2c_port = 1;
         config.pin_pwdn = CAMERA_PIN_PWDN;
         config.pin_reset = CAMERA_PIN_RESET;
         config.xclk_freq_hz = XCLK_FREQ_HZ;
@@ -1073,44 +465,27 @@ private:
         config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
 
         camera_ = new Esp32Camera(config);
+        // No camera is fitted on this unit (the shipped firmware's probe fails the same way).
+        // Report none, so the "take a photo" tool is not offered to the server.
+        camera_ok_ = esp_camera_sensor_get() != nullptr;
+        if (!camera_ok_) {
+            ESP_LOGW(TAG, "No camera sensor found; photo tool disabled");
+        }
     }
 
 public:
     HeySantaBoard() : boot_button_(BOOT_BUTTON_GPIO), wake_button_(WAKE_BUTTON_GPIO) {
         InitializeI2c();
         InitializeSpi();
-        InitializeSt7735Display();
+        InitializeSt7789Display();
         InitializeButtons();
+        // No camera is fitted; kept, with the photo tool hidden, to match the shipped start-up.
         InitializeCamera();
-        servo_controller_.Initialize();
-        
-        // Initialize IMU and start monitoring task (only if enabled)
-#ifdef CONFIG_HEY_SANTA_IMU
-    if (imu_controller_.Initialize(imu_device_)) {
-            imu_task_running_ = true;
-            last_imu_time_ = xTaskGetTickCount() * portTICK_PERIOD_MS;
-            xTaskCreate(ImuTaskWrapper, "imu_task", 4096, this, 5, &imu_task_handle_);
-            ESP_LOGI(TAG, "IMU monitoring task created");
-        } else {
-            ESP_LOGW(TAG, "IMU initialization failed - balance mode disabled");
-        }
-#else
-        ESP_LOGI(TAG, "IMU disabled in build config - balance mode not available");
-#endif
-        
+        Initialize_Motor();
+        InitializeShakeTask();
         InitializeTools();
-
         GetBacklight()->RestoreBrightness();
-        
-        ESP_LOGI(TAG, "HeySanta board initialized with robot dog + IMU balance!");
-    }
-    
-    ~HeySantaBoard() {
-        // Stop IMU task on shutdown
-        if (imu_task_running_) {
-            imu_task_running_ = false;
-            vTaskDelay(pdMS_TO_TICKS(100));
-        }
+        g_santa_board = this;
     }
 
     virtual AudioCodec* GetAudioCodec() override {
@@ -1122,15 +497,28 @@ public:
     virtual Display* GetDisplay() override {
         return display_;
     }
-    
+
     virtual Backlight* GetBacklight() override {
         static PwmBacklight backlight(DISPLAY_BACKLIGHT_PIN, DISPLAY_BACKLIGHT_OUTPUT_INVERT);
         return &backlight;
     }
 
     virtual Camera* GetCamera() override {
-        return camera_;
+        return camera_ok_ ? camera_ : nullptr;
     }
 };
 
 DECLARE_BOARD(HeySantaBoard);
+
+// Called by the application when Santa hears speech (start) and when TTS ends (stop).
+// Direct call: no MCP tool thread, no BLE round trip, no stray MCP reply to the server.
+void HeySantaHeadShake(bool start) {
+    if (!g_santa_board) {
+        return;
+    }
+    if (start) {
+        g_santa_board->HeadShake_start();
+    } else {
+        g_santa_board->HeadShake_requestStop();
+    }
+}
