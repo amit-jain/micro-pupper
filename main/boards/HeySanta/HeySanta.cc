@@ -41,9 +41,12 @@ static HeySantaBoard* g_santa_board = nullptr;
 static const float m1_coefficient = 1.0;
 static const float m2_coefficient = 1.0;
 
-// One head-shake cycle is 160 ms; stop on our own after ~15 s if no stop command arrives.
-static const int kShakeHalfCycleMs = 80;
-static const int kShakeMaxCycles = 15000 / (2 * kShakeHalfCycleMs);
+// Head shake as decoded from the shipped firmware: motor on for 1 s, off for 1 s, never reversed.
+// Reversing it at full speed (as this port first did) reset the robot unless it was on PC USB.
+static const int kShakeSpeed = 87;         // slowest head speed the shipped firmware uses
+static const int kShakeSliceMs = 100;      // how often a stop request is checked
+static const int kShakeSlicesPerHalf = 10;
+static const int kShakeMaxCycles = 150;
 
 class HeySantaCodec : public SantaAudioCodec {
 public:
@@ -187,7 +190,7 @@ private:
     void StopShakeAndWait() {
         shaking_ = false;
         for (int i = 0; i < 20 && shake_task_running_; i++) {
-            vTaskDelay(pdMS_TO_TICKS(kShakeHalfCycleMs / 2));
+            vTaskDelay(pdMS_TO_TICKS(kShakeSliceMs / 2));
         }
     }
 
@@ -215,9 +218,9 @@ private:
         ESP_LOGI(TAG, "Head shake (on/off mode)!");
         for (int i = 0; i < 50; i++) {
             set_motor_A_speed(100);
-            vTaskDelay(kShakeHalfCycleMs / portTICK_PERIOD_MS);
-            set_motor_A_speed(-100);
-            vTaskDelay(kShakeHalfCycleMs / portTICK_PERIOD_MS);
+            vTaskDelay(pdMS_TO_TICKS(50));
+            set_motor_A_speed(0);
+            vTaskDelay(pdMS_TO_TICKS(50));
         }
         SetHeadSpeed(0);
         ESP_LOGI(TAG, "Head shake complete!");
@@ -241,10 +244,17 @@ private:
         ESP_LOGI(TAG, "Head shake starting - will shake until manually stopped or timeout");
         int cycles = 0;
         while (shaking_ && cycles < kShakeMaxCycles) {
-            set_motor_A_speed(100);
-            vTaskDelay(kShakeHalfCycleMs / portTICK_PERIOD_MS);
-            set_motor_A_speed(-100);
-            vTaskDelay(kShakeHalfCycleMs / portTICK_PERIOD_MS);
+            // Ease in: starting at full duty resets the robot on AA batteries.
+            for (int speed = 0; speed < kShakeSpeed && shaking_; speed += 6) {
+                set_motor_A_speed(speed);
+                vTaskDelay(pdMS_TO_TICKS(30));
+            }
+            for (int speed : {kShakeSpeed, 0}) {
+                if (shaking_) set_motor_A_speed(speed);
+                for (int i = 0; i < kShakeSlicesPerHalf && shaking_; i++) {
+                    vTaskDelay(pdMS_TO_TICKS(kShakeSliceMs));
+                }
+            }
             cycles++;
         }
         set_motor_A_speed(0);
