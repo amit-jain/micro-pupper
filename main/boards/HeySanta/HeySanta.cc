@@ -434,6 +434,11 @@ private:
         ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(panel_io, &panel_config, &panel));
 
         esp_lcd_panel_reset(panel);
+        // No reset wire, so this is a software reset, and the driver sends SLPOUT only 20 ms later.
+        // The ST7789 datasheet (9.1.2) can require 120 ms between the two. Without this wait the eyes
+        // often stayed blank after a restart that did not cut the panel's power; with it they came
+        // back in 6 of 6 such restarts.
+        vTaskDelay(pdMS_TO_TICKS(130));
         esp_lcd_panel_init(panel);
         esp_lcd_panel_invert_color(panel, true);
         esp_lcd_panel_swap_xy(panel, DISPLAY_SWAP_XY);
