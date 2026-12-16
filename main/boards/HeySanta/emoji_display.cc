@@ -13,6 +13,11 @@
 
 static const char *TAG = "emoji";
 
+// Reindeer eyes, embedded in the app (see main/CMakeLists.txt) instead of the assets partition.
+extern const uint8_t deer_aaf_start[] asm("_binary_deer_aaf_start");
+extern const uint8_t deer_aaf_end[] asm("_binary_deer_aaf_end");
+static constexpr int kDeerAaf = -1;
+
 namespace anim {
 
 bool EmojiPlayer::OnFlushIoReady(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_io_event_data_t *edata, void *user_ctx)
@@ -82,8 +87,13 @@ void EmojiPlayer::StartPlayer(int aaf, bool repeat, int fps)
         const void *src_data;
         size_t src_len;
 
-        src_data = mmap_assets_get_mem(assets_handle_, aaf);
-        src_len = mmap_assets_get_size(assets_handle_, aaf);
+        if (aaf == kDeerAaf) {
+            src_data = deer_aaf_start;
+            src_len = deer_aaf_end - deer_aaf_start;
+        } else {
+            src_data = mmap_assets_get_mem(assets_handle_, aaf);
+            src_len = mmap_assets_get_size(assets_handle_, aaf);
+        }
 
         anim_player_set_src_data(player_handle_, src_data, src_len);
         anim_player_get_segment(player_handle_, &start, &end);
@@ -122,6 +132,7 @@ void EmojiWidget::SetEmotion(const char* emotion)
          {"bell",       {MMAP_EMOJI_BELL_AAF,      true, 25}},
          {"blinking",   {MMAP_EMOJI_BLINKING_AAF,  true, 10}},
          {"cookie",     {MMAP_EMOJI_COOKIE_AAF,    true, 24}},
+         {"deer",       {kDeerAaf,                 true, 18}},
          {"heart",      {MMAP_EMOJI_HEART_AAF,     true, 25}},
          {"sleep",      {MMAP_EMOJI_SLEEP_AAF,     true, 24}},
          {"snowman",    {MMAP_EMOJI_SNOWMAN_AAF,   true, 25}},

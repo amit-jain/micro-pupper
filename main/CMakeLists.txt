@@ -271,8 +271,15 @@ if(CONFIG_IDF_TARGET_ESP32)
                              )
 endif()
 
+# The reindeer eyes are not in the robot's assets partition; embedding them keeps that partition
+# identical to the shipped one, so rolling back still works.
+set(BOARD_EMBED_FILES "")
+if(CONFIG_BOARD_TYPE_HEYSANTA)
+    set(BOARD_EMBED_FILES "boards/HeySanta/deer.aaf")
+endif()
+
 idf_component_register(SRCS ${SOURCES}
-                    EMBED_FILES ${LANG_SOUNDS} ${COMMON_SOUNDS}
+                    EMBED_FILES ${LANG_SOUNDS} ${COMMON_SOUNDS} ${BOARD_EMBED_FILES}
                     INCLUDE_DIRS ${INCLUDE_DIRS}
                     WHOLE_ARCHIVE
                     )
