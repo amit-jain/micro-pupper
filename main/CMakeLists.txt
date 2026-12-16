@@ -293,6 +293,32 @@ target_compile_definitions(${COMPONENT_LIB}
                     PRIVATE BOARD_TYPE=\"${BOARD_TYPE}\" BOARD_NAME=\"${BOARD_NAME}\"
                     )
 
+# Local and private values come from heysanta/.env, which git ignores (see heysanta/.env.example).
+if(CONFIG_BOARD_TYPE_HEYSANTA)
+    set(SANTA_ENV_FILE "${CMAKE_SOURCE_DIR}/heysanta/.env")
+    if(EXISTS "${SANTA_ENV_FILE}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${SANTA_ENV_FILE}")
+    else()
+        message(WARNING "No heysanta/.env: no server address, and no commands over Wi-Fi")
+    endif()
+
+    # Compiles the value of NAME into one source file only; empty if it is not set.
+    function(santa_env NAME ALLOWED SOURCE)
+        set(LINE "")
+        if(EXISTS "${SANTA_ENV_FILE}")
+            file(STRINGS "${SANTA_ENV_FILE}" LINE REGEX "^${NAME}=" LIMIT_COUNT 1)
+        endif()
+        string(REGEX REPLACE "^${NAME}=" "" VALUE "${LINE}")
+        if(NOT VALUE MATCHES "${ALLOWED}")
+            message(FATAL_ERROR "heysanta/.env: ${NAME} has characters that are not allowed (no quotes or spaces)")
+        endif()
+        set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/${SOURCE}" PROPERTIES
+            COMPILE_DEFINITIONS "${NAME}=\"${VALUE}\"")
+    endfunction()
+    santa_env(SANTA_REMOTE_PASSWORD "^[A-Za-z0-9_-]*$" "boards/HeySanta/remote_server.cc")
+    santa_env(SANTA_SERVER_URL "^(https?://[A-Za-z0-9.:/_-]+)?$" "ota.cc")
+endif()
+
 # 添加生成规则
 add_custom_command(
     OUTPUT ${LANG_HEADER}

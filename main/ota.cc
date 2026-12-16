@@ -46,7 +46,11 @@ std::string Ota::GetCheckVersionUrl() {
     Settings settings("wifi", false);
     std::string url = settings.GetString("ota_url");
     if (url.empty()) {
+#ifdef SANTA_SERVER_URL
+        url = SANTA_SERVER_URL;  // HeySanta: from heysanta/.env
+#else
         url = CONFIG_OTA_URL;
+#endif
     }
     return url;
 }

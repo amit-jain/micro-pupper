@@ -19,7 +19,7 @@ static esp_err_t Reply(httpd_req_t* req, const char* status, const char* text) {
 static bool Allowed(httpd_req_t* req) {
     char value[128] = "";
     if (httpd_req_get_hdr_value_str(req, "Authorization", value, sizeof(value)) == ESP_OK &&
-        RemotePasswordMatches(value, CONFIG_SANTA_REMOTE_PASSWORD)) {
+        RemotePasswordMatches(value, SANTA_REMOTE_PASSWORD)) {
         return true;
     }
     ESP_LOGW(TAG, "Refused: wrong password");
@@ -106,7 +106,7 @@ static esp_err_t HandleDo(httpd_req_t* req) {
 
 void StartRemoteServer() {
     static httpd_handle_t server = nullptr;
-    if (server != nullptr || CONFIG_SANTA_REMOTE_PASSWORD[0] == '\0') {
+    if (server != nullptr || SANTA_REMOTE_PASSWORD[0] == '\0') {
         return;
     }
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
