@@ -8,6 +8,9 @@
 #include "font_awesome_symbols.h"
 #include "assets/lang_config.h"
 #include "mcp_server.h"
+#ifdef CONFIG_BOARD_TYPE_HEYSANTA
+#include "boards/HeySanta/remote_command.h"
+#endif
 #if CONFIG_BT_NIMBLE_ENABLED
 #include "protocols/ble_protocol.h"
 #endif
@@ -1072,29 +1075,7 @@ void Application::ProcessBleTextCommand(const std::string& text) {
     ESP_LOGI(TAG, "🔵 Decoded text: '%s'", decoded_text.c_str());
 
 #ifdef CONFIG_BOARD_TYPE_HEYSANTA
-    // HeySanta on the local server: BLE text is something the child said. Send it the way the
-    // wake word is sent ("listen"/"detect" with text); the server answers it as a chat turn.
-    // (MangDang's server spoke the text aloud instead; that request means nothing locally.)
-    Schedule([this, decoded_text]() {
-        if (!protocol_) {
-            SendBleTextResponse("error", "Protocol not available");
-            return;
-        }
-        if (device_state_ == kDeviceStateSpeaking) {
-            AbortSpeaking(kAbortReasonNone);
-        }
-        if (!protocol_->IsAudioChannelOpened()) {
-            SetDeviceState(kDeviceStateConnecting);
-            if (!protocol_->OpenAudioChannel()) {
-                SendBleTextResponse("error", "Failed to open audio channel");
-                return;
-            }
-        }
-        ESP_LOGI(TAG, "BLE text as user speech: %s", decoded_text.c_str());
-        protocol_->SendWakeWordDetected(decoded_text);
-        SetListeningMode(aec_mode_ == kAecOff ? kListeningModeAutoStop : kListeningModeRealtime);
-        SendBleTextResponse("ok", decoded_text);
-    });
+    HearText(decoded_text);
     return;
 #endif
     
@@ -1152,6 +1133,34 @@ void Application::ProcessBleTextCommand(const std::string& text) {
     ESP_LOGI(TAG, "🔵 === BLE TTS MESSAGE SENT TO SERVER ===");
     ESP_LOGI(TAG, "🔵 ProcessBleTextCommand() completed successfully");
 }
+
+#ifdef CONFIG_BOARD_TYPE_HEYSANTA
+void Application::HearText(const std::string& text) {
+    // HeySanta on the local server: text sent over BLE or Wi-Fi is something the child said. Send
+    // it the way the wake word is sent ("listen"/"detect" with text); the server answers it as a chat turn.
+    // (MangDang's server spoke the text aloud instead; that request means nothing locally.)
+    Schedule([this, text]() {
+        if (!protocol_) {
+            SendBleTextResponse("error", "Protocol not available");
+            return;
+        }
+        if (device_state_ == kDeviceStateSpeaking) {
+            AbortSpeaking(kAbortReasonNone);
+        }
+        if (!protocol_->IsAudioChannelOpened()) {
+            SetDeviceState(kDeviceStateConnecting);
+            if (!protocol_->OpenAudioChannel()) {
+                SendBleTextResponse("error", "Failed to open audio channel");
+                return;
+            }
+        }
+        ESP_LOGI(TAG, "Text as user speech: %s", text.c_str());
+        protocol_->SendWakeWordDetected(JsonEscape(text));
+        SetListeningMode(aec_mode_ == kAecOff ? kListeningModeAutoStop : kListeningModeRealtime);
+        SendBleTextResponse("ok", text);
+    });
+}
+#endif
 
 void Application::SendBleTextResponse(const std::string& status, const std::string& message) {
     if (ble_protocol_ && ble_protocol_->IsConnected()) {

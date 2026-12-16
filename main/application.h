@@ -63,6 +63,7 @@ public:
     void SetWebControlPanelActive(bool active);
     bool IsWebControlPanelActive() const;
     void PlaySound(const std::string_view& sound);
+    void HearText(const std::string& text);  // answer text as if Santa had heard it
     bool CanEnterSleepMode();
     void SendMcpMessage(const std::string& payload);
     void SendSystemCommand(const std::string& command);

@@ -17,14 +17,31 @@
 #include "mcp_server.h"
 #include "audio/codecs/santa_audio_codec.h"
 #include "emoji_display.h"
+#include "join_policy.h"
+#include "ota.h"
+#include "hip_motion.h"
+#include "panel_sync.h"
+#include "remote_server.h"
+#include "sleep_policy.h"
 
 #include <esp_log.h>
 #include <esp_lcd_panel_vendor.h>
 #include <driver/i2c_master.h>
 #include <driver/spi_common.h>
 #include <driver/ledc.h>
+#include <esp_lcd_panel_commands.h>
+#include <esp_rom_gpio.h>
+#include <esp_rom_sys.h>
+#include <esp_wifi.h>
+#include <lwip/netdb.h>
+#include <lwip/sockets.h>
+#include <ssid_manager.h>
 #include <wifi_station.h>
+#include <esp_sleep.h>
+#include <esp_system.h>
+#include <esp_timer.h>
 #include "driver/gpio.h"
+#include "driver/rtc_io.h"
 #include "esp_random.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -32,6 +49,7 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <mutex>
 
 #define TAG "HeySanta"
 
@@ -47,6 +65,33 @@ static const int kShakeSpeed = 87;         // slowest head speed the shipped fir
 static const int kShakeSliceMs = 100;      // how often a stop request is checked
 static const int kShakeSlicesPerHalf = 10;
 static const int kShakeMaxCycles = 150;
+
+static const int kIdleSleepSeconds = 15 * 60;
+
+static const int kJoinTimeoutMs = 15 * 1000;  // a good join has its address within about 6 s
+static const int kServerTimeoutSeconds = 5;
+
+static const gpio_num_t kScreenClockPin = GPIO_NUM_41;
+static const gpio_num_t kScreenDataPin = GPIO_NUM_40;
+static const gpio_num_t kScreenDcPin = GPIO_NUM_39;
+
+// Pins held at a fixed level during deep sleep, where they would otherwise float.
+struct SleepPin {
+    gpio_num_t pin;
+    int level;
+};
+static const SleepPin kSleepPins[] = {
+    {kScreenClockPin, 1},  // must stay at its idle level, see HoldScreenClock()
+    {kScreenDataPin, 0},
+    {kScreenDcPin, 0},
+    {DISPLAY_BACKLIGHT_PIN, DISPLAY_BACKLIGHT_OUTPUT_INVERT ? 1 : 0},  // off
+    {(gpio_num_t)LEDC_M1_CHANNEL_A_IO, 0},
+    {(gpio_num_t)LEDC_M1_CHANNEL_B_IO, 0},
+    {(gpio_num_t)LEDC_M2_CHANNEL_A_IO, 0},
+    {(gpio_num_t)LEDC_M2_CHANNEL_B_IO, 0},
+    {AUDIO_I2S_GPIO_BCLK, 0},
+    {AUDIO_I2S_GPIO_WS, 0},
+};
 
 class HeySantaCodec : public SantaAudioCodec {
 public:
@@ -71,6 +116,12 @@ private:
     std::atomic<bool> shaking_{false};
     std::atomic<bool> shake_task_running_{false};
     TaskHandle_t shake_task_ = nullptr;
+    esp_lcd_panel_handle_t panel_ = nullptr;
+    const bool woke_from_sleep_ = esp_reset_reason() == ESP_RST_DEEPSLEEP;
+    std::mutex sleep_mutex_;  // guards sleep_policy_
+    SleepPolicy sleep_policy_{kIdleSleepSeconds};
+    std::atomic<bool> going_to_sleep_{false};
+    esp_timer_handle_t sleep_timer_ = nullptr;
 
     void Initialize_Motor(void) {
         ledc_timer_config_t ledc_timer = {
@@ -130,41 +181,18 @@ private:
         }
     }
 
-    // motor: 1 head, 2 hip; mode: 0 slow, 1 mid, 2 fast; dir: 1 forward, -1 backward
-    void movement_type(int motor, uint32_t mode, int dir) {
-        int speed_head[3] = {87, 93, 100};
-        int speed_hip[3] = {90, 95, 100};
-        int speed;
-        if (motor == 1) {
-            speed = dir == 1 ? speed_head[mode] : -speed_head[mode];
-            ESP_LOGI(TAG, "Setting head speed to %d", speed);
-            set_motor_A_speed(speed);
-        } else {
-            speed = dir == 1 ? speed_hip[mode] : -speed_hip[mode];
-            ESP_LOGI(TAG, "Setting hip speed to %d", speed);
-            if (speed < 0) {
-                speed = abs(speed);
-                int step = speed / 4;
-                for (int i = 1; i <= 4; i++) {
-                    set_motor_B_speed(speed);  // ease off to avoid a sudden jerk
-                    speed -= step;
-                    vTaskDelay(25 / portTICK_PERIOD_MS);
-                }
-                set_motor_B_speed(0);
-            } else {
-                set_motor_B_speed(speed);
-            }
-        }
+    // Gentle swings, as on the shipped firmware; see hip_motion.h. Never drive the hips harder.
+    static void SwingHipsGently(int swings) {
+        struct {
+            void Set(int speed) { set_motor_B_speed(speed); }
+            void Wait(int ms) { vTaskDelay(pdMS_TO_TICKS(ms)); }
+        } hip;
+        SwingHips(hip, swings);
     }
 
     void SetHeadSpeed(int speed) {
         ESP_LOGI(TAG, "Setting head speed to %d", speed);
         set_motor_A_speed(speed);
-    }
-
-    void SetHipSpeed(int speed) {
-        ESP_LOGI(TAG, "Setting hip speed to %d", speed);
-        set_motor_B_speed(speed);
     }
 
     uint32_t unbiasedRandom3() {
@@ -198,18 +226,12 @@ private:
         StopShakeAndWait();
         for (int i = 1; i <= 3; i++) {
             uint32_t head_mode = unbiasedRandom3();
-            uint32_t hip_mode = unbiasedRandom3();
-            movement_type(1, head_mode, 1);
+            static const int kHeadSpeeds[3] = {87, 93, 100};
+            SetHeadSpeed(kHeadSpeeds[head_mode]);
             vTaskDelay(unbiasedRandomRange(1500, 5000) / portTICK_PERIOD_MS);
             set_motor_A_speed(0);
             vTaskDelay(unbiasedRandomRange(150, 1000) / portTICK_PERIOD_MS);
-            for (int j = 0; j < 3; j++) {
-                movement_type(2, hip_mode, 1);
-                vTaskDelay(150 / portTICK_PERIOD_MS);
-                movement_type(2, hip_mode, -1);
-                vTaskDelay(150 / portTICK_PERIOD_MS);
-            }
-            set_motor_B_speed(0);
+            SwingHipsGently(3);
         }
     }
 
@@ -303,18 +325,272 @@ private:
         StopShakeAndWait();
         ESP_LOGI(TAG, "Hip shake (on/off mode)!");
         SetHeadSpeed(0);
-        for (int i = 0; i < 12; i++) {
-            SetHipSpeed(100);
-            vTaskDelay(150 / portTICK_PERIOD_MS);
-            SetHipSpeed(0);
-            vTaskDelay(50 / portTICK_PERIOD_MS);
-            SetHipSpeed(-100);
-            vTaskDelay(150 / portTICK_PERIOD_MS);
-            SetHipSpeed(0);
-            vTaskDelay(50 / portTICK_PERIOD_MS);
-        }
-        SetHipSpeed(0);
+        SwingHipsGently(12);
         ESP_LOGI(TAG, "Hip shake complete!");
+    }
+
+    static void DriveSleepPins() {
+        for (const auto& p : kSleepPins) {
+            gpio_set_level(p.pin, p.level);
+            gpio_config_t cfg = {};
+            cfg.pin_bit_mask = 1ULL << p.pin;
+            cfg.mode = GPIO_MODE_OUTPUT;
+            gpio_config(&cfg);
+            gpio_set_level(p.pin, p.level);
+        }
+    }
+
+    // After deep sleep the pins are still held. Drive the same levels before letting go, so
+    // neither the screen nor the motors see a change.
+    void ReleaseSleepPins() {
+        if (!woke_from_sleep_) {
+            return;
+        }
+        ESP_LOGI(TAG, "Woke from sleep, button mask 0x%lx", (unsigned long)esp_sleep_get_ext1_wakeup_status());
+        DriveSleepPins();
+        gpio_deep_sleep_hold_dis();
+        for (const auto& p : kSleepPins) {
+            if (p.pin != kScreenClockPin) {  // stays held until InitializeSt7789Display()
+                gpio_hold_dis(p.pin);
+            }
+        }
+    }
+
+    // The panel has no CS wire, so it counts every rising clock edge it ever sees. One extra edge
+    // leaves it reading all commands one bit out of step (eyes lit but blank) until its power is
+    // cut or seven more edges arrive; a software reset does not help. SPI mode 2 idles high, so
+    // the clock must never dip while the SPI driver is not in charge of it. Slips that still happen
+    // (a short reset, a crash, motor noise) are undone by SyncScreen().
+    static void HoldScreenClock() {
+        gpio_set_level(kScreenClockPin, 1);
+        gpio_set_direction(kScreenClockPin, GPIO_MODE_OUTPUT);
+        esp_rom_gpio_pad_select_gpio(kScreenClockPin);  // it starts up as a JTAG pin, not driven at all
+        gpio_hold_en(kScreenClockPin);
+    }
+
+    // Drives the panel's wires by hand, before the SPI driver takes them. The panel takes a bit on
+    // the rising clock edge and answers on the same data wire.
+    struct ScreenWires {
+        void SetDc(int level) { gpio_set_level(kScreenDcPin, level); }
+
+        void WriteBit(int bit) {
+            gpio_set_direction(kScreenDataPin, GPIO_MODE_OUTPUT);
+            gpio_set_level(kScreenClockPin, 0);
+            gpio_set_level(kScreenDataPin, bit);
+            esp_rom_delay_us(2);
+            gpio_set_level(kScreenClockPin, 1);
+            esp_rom_delay_us(2);
+        }
+
+        int ReadBit() {
+            gpio_set_direction(kScreenDataPin, GPIO_MODE_INPUT);
+            gpio_set_level(kScreenClockPin, 0);
+            esp_rom_delay_us(4);
+            int bit = gpio_get_level(kScreenDataPin);
+            gpio_set_level(kScreenClockPin, 1);
+            esp_rom_delay_us(4);
+            return bit;
+        }
+    };
+
+    // Call with the clock held high; leaves it held high. Anything the panel misread on the way is
+    // undone by the software reset that follows.
+    static void SyncScreen() {
+        gpio_reset_pin(kScreenDcPin);
+        gpio_reset_pin(kScreenDataPin);
+        gpio_set_pull_mode(kScreenDataPin, GPIO_PULLUP_ONLY);
+        gpio_set_level(kScreenDcPin, 1);
+        gpio_set_level(kScreenDataPin, 1);
+        gpio_set_direction(kScreenDcPin, GPIO_MODE_OUTPUT);
+        gpio_set_direction(kScreenDataPin, GPIO_MODE_OUTPUT);
+        gpio_hold_dis(kScreenClockPin);
+
+        ScreenWires wires;
+        int added = SyncPanel(wires);
+
+        gpio_hold_en(kScreenClockPin);
+        gpio_set_direction(kScreenDataPin, GPIO_MODE_OUTPUT);
+        if (added < 0) {
+            ESP_LOGE(TAG, "Screen does not answer");
+        } else if (added > 0) {
+            ESP_LOGW(TAG, "Screen was out of step; fixed with %d clocks", added);
+        } else {
+            ESP_LOGI(TAG, "Screen in step");
+        }
+    }
+
+    // The button that woke him is usually let go during start-up. Ignore that press: it must not
+    // open the Wi-Fi setup page, which is what a press during start-up otherwise does.
+    bool IsWakeUpPress() {
+        auto state = Application::GetInstance().GetDeviceState();
+        return woke_from_sleep_ && (state == kDeviceStateUnknown || state == kDeviceStateStarting ||
+                                    state == kDeviceStateActivating);
+    }
+
+    void CancelSleep() {
+        std::lock_guard<std::mutex> lock(sleep_mutex_);
+        sleep_policy_.Cancel();
+    }
+
+    void InitializeSleepTimer() {
+        esp_timer_create_args_t args = {};
+        args.callback = [](void* arg) { static_cast<HeySantaBoard*>(arg)->SleepTick(); };
+        args.arg = this;
+        args.name = "santa_sleep";
+        args.skip_unhandled_events = true;
+        ESP_ERROR_CHECK(esp_timer_create(&args, &sleep_timer_));
+        ESP_ERROR_CHECK(esp_timer_start_periodic(sleep_timer_, 1000000));
+    }
+
+    void SleepTick() {
+        if (going_to_sleep_) {
+            return;
+        }
+        auto& app = Application::GetInstance();
+        auto state = app.GetDeviceState();
+        SleepPolicy::Action action;
+        bool requested;
+        {
+            std::lock_guard<std::mutex> lock(sleep_mutex_);
+            action = sleep_policy_.Tick(app.CanEnterSleepMode(), state == kDeviceStateSpeaking);
+            requested = sleep_policy_.requested();
+        }
+        if (action == SleepPolicy::Action::kHangUp) {
+            if (state == kDeviceStateListening || state == kDeviceStateSpeaking) {
+                app.ToggleChatState();  // closes the conversation, or stops him talking
+            }
+        } else if (action == SleepPolicy::Action::kSleep) {
+            going_to_sleep_ = true;
+            app.Schedule([this, requested]() {
+                // Someone may have started talking to him since the timer fired.
+                if (requested || Application::GetInstance().CanEnterSleepMode()) {
+                    EnterSleep();
+                }
+                CancelSleep();  // still here: he did not go to sleep
+                going_to_sleep_ = false;
+            });
+        }
+    }
+
+    // Both buttons can wake him. One that reads as pressed now would wake him at once, so wait
+    // for it to be let go, and leave it out if it never is.
+    uint64_t WakeButtonMask() {
+        const gpio_num_t buttons[] = {BOOT_BUTTON_GPIO, WAKE_BUTTON_GPIO};
+        uint64_t mask = 0;
+        for (int i = 0; i < 50; i++) {
+            mask = 0;
+            for (auto pin : buttons) {
+                if (gpio_get_level(pin) == 1) {
+                    mask |= 1ULL << pin;
+                }
+            }
+            if (mask == ((1ULL << BOOT_BUTTON_GPIO) | (1ULL << WAKE_BUTTON_GPIO))) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
+        return mask;
+    }
+
+    // Runs on the main task. Returns only if sleeping is not possible; waking is a fresh start.
+    void EnterSleep() {
+        uint64_t wake_mask = WakeButtonMask();
+        ESP_LOGI(TAG, "Going to sleep, wake button mask 0x%lx", (unsigned long)wake_mask);
+        if (wake_mask == 0) {
+            ESP_LOGE(TAG, "No usable wake button; staying awake");
+            return;
+        }
+
+        StopShakeAndWait();
+        set_motor_A_speed(0);
+        set_motor_B_speed(0);
+
+        auto& audio = Application::GetInstance().GetAudioService();
+        audio.EnableVoiceProcessing(false);
+        audio.EnableWakeWordDetection(false);
+        vTaskDelay(pdMS_TO_TICKS(200));  // let the microphone task finish its last read
+        GetAudioCodec()->EnableInput(false);
+        GetAudioCodec()->EnableOutput(false);
+
+        GetBacklight()->SetBrightness(0);  // fades; the saved brightness is untouched
+        vTaskDelay(pdMS_TO_TICKS(600));
+        display_->GetPlayer()->StopPlayer();
+        vTaskDelay(pdMS_TO_TICKS(300));
+        esp_lcd_panel_disp_on_off(panel_, false);
+        esp_lcd_panel_disp_sleep(panel_, true);
+
+        WifiStation::GetInstance().Stop();
+
+        DriveSleepPins();
+        for (const auto& p : kSleepPins) {
+            gpio_hold_en(p.pin);
+        }
+        gpio_deep_sleep_hold_en();
+
+        for (auto pin : {BOOT_BUTTON_GPIO, WAKE_BUTTON_GPIO}) {
+            if (wake_mask & (1ULL << pin)) {
+                rtc_gpio_pullup_en(pin);
+                rtc_gpio_pulldown_dis(pin);
+            }
+        }
+        esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);  // keeps the pull-ups
+        ESP_ERROR_CHECK(esp_sleep_enable_ext1_wakeup_io(wake_mask, ESP_EXT1_WAKEUP_ANY_LOW));
+        ESP_LOGI(TAG, "Asleep");
+        vTaskDelay(pdMS_TO_TICKS(50));  // let the log line out
+        esp_deep_sleep_start();
+    }
+
+    // True if the server's machine answers at all; a refused connection counts, as the Wi-Fi works.
+    static bool ServerAnswers() {
+        Ota ota;
+        std::string url = ota.GetCheckVersionUrl();
+        std::string port = url.rfind("https://", 0) == 0 ? "443" : "80";
+        size_t start = url.find("://");
+        start = start == std::string::npos ? 0 : start + 3;
+        std::string host = url.substr(start, url.find('/', start) - start);
+        size_t colon = host.find(':');
+        if (colon != std::string::npos) {
+            port = host.substr(colon + 1);
+            host.resize(colon);
+        }
+
+        addrinfo hints = {};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        addrinfo* address = nullptr;
+        if (getaddrinfo(host.c_str(), port.c_str(), &hints, &address) != 0 || address == nullptr) {
+            return false;
+        }
+        bool answers = false;
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd >= 0) {
+            fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+            if (connect(fd, address->ai_addr, address->ai_addrlen) == 0) {
+                answers = true;
+            } else if (errno == EINPROGRESS) {
+                fd_set writable;
+                FD_ZERO(&writable);
+                FD_SET(fd, &writable);
+                timeval timeout = {.tv_sec = kServerTimeoutSeconds, .tv_usec = 0};
+                if (select(fd + 1, nullptr, &writable, nullptr, &timeout) > 0) {
+                    int error = 0;
+                    socklen_t length = sizeof(error);
+                    getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length);
+                    answers = error == 0 || error == ECONNREFUSED;
+                }
+            }
+            close(fd);
+        }
+        freeaddrinfo(address);
+        return answers;
+    }
+
+    // Leaves the access point; WifiStation joins again by itself when it sees the disconnect.
+    static void RejoinWifi() {
+        esp_wifi_disconnect();
+        for (int i = 0; i < 20 && WifiStation::GetInstance().IsConnected(); i++) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
     }
 
     void InitializeTools() {
@@ -360,6 +636,18 @@ private:
                 return "Audio codec not available";
             });
 
+        mcp_server.AddTool("self.system.sleep",
+            "Power Santa down. Use only for a direct order to Santa such as 'go to sleep', 'sleep now' or "
+            "'take a nap'. Questions about sleep, and 'good night', are not orders: use continue_chat for those.",
+            PropertyList(),
+            [this](const PropertyList& properties) -> ReturnValue {
+                ESP_LOGI(TAG, "Sleep command received");
+                std::lock_guard<std::mutex> lock(sleep_mutex_);
+                sleep_policy_.Request();
+                return "Santa falls asleep right after this answer. Say one short good night, and that "
+                       "pressing his button wakes him up.";
+            });
+
         mcp_server.AddTool("self.system.quit", "Quit the application and restart Santa. Use when user says goodbye, wants to end the conversation, or asks Santa to go away.", PropertyList(),
             [this](const PropertyList& properties) -> ReturnValue {
                 ESP_LOGI(TAG, "Quit command received - sending exit command to server");
@@ -385,18 +673,27 @@ private:
     }
 
     void InitializeSpi() {
+        HoldScreenClock();
+        SyncScreen();
         spi_bus_config_t buscfg = {};
-        buscfg.mosi_io_num = GPIO_NUM_40;
+        buscfg.mosi_io_num = kScreenDataPin;
         buscfg.miso_io_num = GPIO_NUM_NC;
-        buscfg.sclk_io_num = GPIO_NUM_41;
+        buscfg.sclk_io_num = kScreenClockPin;
         buscfg.quadwp_io_num = GPIO_NUM_NC;
         buscfg.quadhd_io_num = GPIO_NUM_NC;
         buscfg.max_transfer_sz = DISPLAY_WIDTH * DISPLAY_HEIGHT * sizeof(uint16_t);
         ESP_ERROR_CHECK(spi_bus_initialize(SPI3_HOST, &buscfg, SPI_DMA_CH_AUTO));
+        // Noise from the hip motor makes the panel miscount a clock of default strength at 80 MHz,
+        // which blanks the eyes: 9 of 10 runs of three full-power hip shakes. Full strength seemed to help.
+        ESP_ERROR_CHECK(gpio_set_drive_capability(kScreenClockPin, GPIO_DRIVE_CAP_3));
     }
 
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
+            if (IsWakeUpPress()) {
+                return;
+            }
+            CancelSleep();
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting && !WifiStation::GetInstance().IsConnected()) {
                 ResetWifiConfiguration();
@@ -405,6 +702,10 @@ private:
         });
 
         wake_button_.OnClick([this]() {
+            if (IsWakeUpPress()) {
+                return;
+            }
+            CancelSleep();
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting && !WifiStation::GetInstance().IsConnected()) {
                 ResetWifiConfiguration();
@@ -426,6 +727,10 @@ private:
         io_config.lcd_cmd_bits = 8;
         io_config.lcd_param_bits = 8;
         ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(SPI3_HOST, &io_config, &panel_io));
+        // The SPI driver sets the clock's idle level at its first transfer. The held pin hides that
+        // transfer from the panel; afterwards the clock idles high and can be let go.
+        ESP_ERROR_CHECK(esp_lcd_panel_io_tx_param(panel_io, LCD_CMD_NOP, nullptr, 0));
+        gpio_hold_dis(kScreenClockPin);
 
         esp_lcd_panel_dev_config_t panel_config = {};
         panel_config.reset_gpio_num = GPIO_NUM_NC;
@@ -435,9 +740,7 @@ private:
 
         esp_lcd_panel_reset(panel);
         // No reset wire, so this is a software reset, and the driver sends SLPOUT only 20 ms later.
-        // The ST7789 datasheet (9.1.2) can require 120 ms between the two. Without this wait the eyes
-        // often stayed blank after a restart that did not cut the panel's power; with it they came
-        // back in 6 of 6 such restarts.
+        // The ST7789 datasheet (9.1.2) can require 120 ms between the two.
         vTaskDelay(pdMS_TO_TICKS(130));
         esp_lcd_panel_init(panel);
         esp_lcd_panel_invert_color(panel, true);
@@ -446,6 +749,7 @@ private:
         esp_lcd_panel_disp_on_off(panel, true);
 
         ESP_LOGI(TAG, "Panel handle: %p, Panel IO handle: %p", panel, panel_io);
+        panel_ = panel;
         display_ = new anim::EmojiWidget(panel, panel_io);
     }
 
@@ -490,6 +794,7 @@ private:
 
 public:
     HeySantaBoard() : boot_button_(BOOT_BUTTON_GPIO), wake_button_(WAKE_BUTTON_GPIO) {
+        ReleaseSleepPins();
         InitializeI2c();
         InitializeSpi();
         InitializeSt7789Display();
@@ -500,7 +805,37 @@ public:
         InitializeShakeTask();
         InitializeTools();
         GetBacklight()->RestoreBrightness();
+        InitializeSleepTimer();
         g_santa_board = this;
+    }
+
+    // Now and then a join looks fine but carries no traffic: no address, or no answer from the
+    // server for minutes. Joining again beats waiting. The stock code instead opens the Wi-Fi setup
+    // page after one failure and stays awake there for good, which would empty a power bank.
+    virtual void StartNetwork() override {
+        if (wifi_config_mode_ || SsidManager::GetInstance().GetSsidList().empty()) {
+            WifiBoard::StartNetwork();
+            return;
+        }
+        auto& station = WifiStation::GetInstance();
+        station.Start();
+        JoinPolicy policy;
+        while (true) {
+            bool has_address = station.WaitForConnected(kJoinTimeoutMs);
+            bool server_answers = has_address && ServerAnswers();
+            auto action = policy.Next(has_address, server_answers);
+            if (action == JoinPolicy::Action::kProceed) {
+                ESP_LOGI(TAG, "Wi-Fi ready, server %s", server_answers ? "answers" : "silent");
+                StartRemoteServer();
+                return;
+            }
+            ESP_LOGW(TAG, "Wi-Fi try failed: %s", has_address ? "server silent" : "no address");
+            if (action == JoinPolicy::Action::kSleep) {
+                EnterSleep();
+                policy = JoinPolicy();  // could not sleep: keep trying
+            }
+            RejoinWifi();
+        }
     }
 
     virtual AudioCodec* GetAudioCodec() override {

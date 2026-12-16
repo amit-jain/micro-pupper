@@ -401,6 +401,14 @@ config USE_WECHAT_MESSAGE_STYLE
     help
         使用微信聊天界面风格
 
+config SANTA_REMOTE_PASSWORD
+    string "Password for commands over Wi-Fi"
+    default ""
+    depends on BOARD_TYPE_HEYSANTA
+    help
+        Lets e.g. Home Assistant send Santa commands over the home Wi-Fi (boards/HeySanta/remote_server.h).
+        Empty: off. Keep it in sdkconfig, which is not committed.
+
 config HEY_SANTA_IMU
     bool "Enable HEYSANTA QMI8658A IMU support"
     default y
