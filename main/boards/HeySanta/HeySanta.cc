@@ -23,6 +23,7 @@
 #include "panel_sync.h"
 #include "remote_server.h"
 #include "sleep_policy.h"
+#include "start_report.h"
 
 #include <esp_log.h>
 #include <esp_lcd_panel_vendor.h>
@@ -38,6 +39,8 @@
 #include <ssid_manager.h>
 #include <wifi_station.h>
 #include <esp_sleep.h>
+#include <esp_attr.h>
+#include <esp32s3/rtc.h>  // esp_rtc_get_time_us()
 #include <esp_system.h>
 #include <esp_timer.h>
 #include "driver/gpio.h"
@@ -93,6 +96,28 @@ static const SleepPin kSleepPins[] = {
     {AUDIO_I2S_GPIO_WS, 0},
 };
 
+// Notes to himself for the next start, see StartReport(). They survive a restart, not a power cut.
+static RTC_NOINIT_ATTR SleepPhase sleep_phase;
+static RTC_NOINIT_ATTR uint64_t asleep_since_us;
+
+static const char* ResetName() {
+    switch (esp_reset_reason()) {
+        case ESP_RST_POWERON: return "power on";
+        case ESP_RST_EXT: return "reset pin";
+        case ESP_RST_SW: return "software restart";
+        case ESP_RST_PANIC: return "crash";
+        case ESP_RST_INT_WDT: return "interrupt watchdog";
+        case ESP_RST_TASK_WDT: return "task watchdog";
+        case ESP_RST_WDT: return "other watchdog";
+        case ESP_RST_DEEPSLEEP: return "deep sleep";
+        case ESP_RST_BROWNOUT: return "brownout";
+        case ESP_RST_USB: return "USB";
+        case ESP_RST_JTAG: return "JTAG";
+        case ESP_RST_PWR_GLITCH: return "power glitch";
+        default: return "unknown reset";
+    }
+}
+
 class HeySantaCodec : public SantaAudioCodec {
 public:
     HeySantaCodec(i2c_master_bus_handle_t i2c_bus, int input_sample_rate, int output_sample_rate,
@@ -120,7 +145,9 @@ private:
     const bool woke_from_sleep_ = esp_reset_reason() == ESP_RST_DEEPSLEEP;
     std::mutex sleep_mutex_;  // guards sleep_policy_
     SleepPolicy sleep_policy_{kIdleSleepSeconds};
+    std::string start_report_;
     std::atomic<bool> going_to_sleep_{false};
+    std::atomic<bool> napping_{false};
     esp_timer_handle_t sleep_timer_ = nullptr;
 
     void Initialize_Motor(void) {
@@ -448,6 +475,12 @@ private:
         }
         auto& app = Application::GetInstance();
         auto state = app.GetDeviceState();
+        if (napping_) {
+            if (state != kDeviceStateIdle || shaking_) {  // a message, or a dance
+                WakeFromNap();
+            }
+            return;
+        }
         SleepPolicy::Action action;
         bool requested;
         {
@@ -464,12 +497,33 @@ private:
             app.Schedule([this, requested]() {
                 // Someone may have started talking to him since the timer fired.
                 if (requested || Application::GetInstance().CanEnterSleepMode()) {
-                    EnterSleep();
+                    Nap();
                 }
-                CancelSleep();  // still here: he did not go to sleep
+                CancelSleep();
                 going_to_sleep_ = false;
             });
         }
+    }
+
+    // His everyday sleep: eyes dark and no movement, but running and on the Wi-Fi. In deep sleep on a
+    // power bank his board lost power after a second and he started up again (2026-12-17).
+    void Nap() {
+        StopShakeAndWait();
+        GetBacklight()->SetBrightness(0);  // fades; the saved brightness is untouched
+        napping_ = true;
+        ESP_LOGI(TAG, "Napping");
+    }
+
+    // False if he was not napping. May be called from any task.
+    bool WakeFromNap() {
+        if (!napping_.exchange(false)) {
+            return false;
+        }
+        CancelSleep();
+        // Reads a stored setting, which the Wi-Fi command task must not do: its stack is in PSRAM.
+        Application::GetInstance().Schedule([this]() { GetBacklight()->RestoreBrightness(); });
+        ESP_LOGI(TAG, "Awake from nap");
+        return true;
     }
 
     // Both buttons can wake him. One that reads as pressed now would wake him at once, so wait
@@ -492,7 +546,8 @@ private:
         return mask;
     }
 
-    // Runs on the main task. Returns only if sleeping is not possible; waking is a fresh start.
+    // Deep sleep, for when he cannot get onto the Wi-Fi. Runs on the main task. Returns only if
+    // sleeping is not possible; waking is a fresh start.
     void EnterSleep() {
         uint64_t wake_mask = WakeButtonMask();
         ESP_LOGI(TAG, "Going to sleep, wake button mask 0x%lx", (unsigned long)wake_mask);
@@ -501,6 +556,7 @@ private:
             return;
         }
 
+        sleep_phase = SleepPhase::kGoingToSleep;
         StopShakeAndWait();
         set_motor_A_speed(0);
         set_motor_B_speed(0);
@@ -537,6 +593,8 @@ private:
         ESP_ERROR_CHECK(esp_sleep_enable_ext1_wakeup_io(wake_mask, ESP_EXT1_WAKEUP_ANY_LOW));
         ESP_LOGI(TAG, "Asleep");
         vTaskDelay(pdMS_TO_TICKS(50));  // let the log line out
+        sleep_phase = SleepPhase::kAsleep;
+        asleep_since_us = esp_rtc_get_time_us();
         esp_deep_sleep_start();
     }
 
@@ -690,7 +748,7 @@ private:
 
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
-            if (IsWakeUpPress()) {
+            if (IsWakeUpPress() || WakeFromNap()) {
                 return;
             }
             CancelSleep();
@@ -702,7 +760,7 @@ private:
         });
 
         wake_button_.OnClick([this]() {
-            if (IsWakeUpPress()) {
+            if (IsWakeUpPress() || WakeFromNap()) {
                 return;
             }
             CancelSleep();
@@ -794,6 +852,10 @@ private:
 
 public:
     HeySantaBoard() : boot_button_(BOOT_BUTTON_GPIO), wake_button_(WAKE_BUTTON_GPIO) {
+        start_report_ = StartReport(ResetName(), woke_from_sleep_, esp_sleep_get_ext1_wakeup_status(), sleep_phase,
+                                    (int64_t)(esp_rtc_get_time_us() - asleep_since_us) / 1000);
+        ESP_LOGI(TAG, "Start: %s", start_report_.c_str());
+        sleep_phase = SleepPhase::kAwake;
         ReleaseSleepPins();
         InitializeI2c();
         InitializeSpi();
@@ -826,7 +888,7 @@ public:
             auto action = policy.Next(has_address, server_answers);
             if (action == JoinPolicy::Action::kProceed) {
                 ESP_LOGI(TAG, "Wi-Fi ready, server %s", server_answers ? "answers" : "silent");
-                StartRemoteServer();
+                StartRemoteServer(start_report_, [this]() { WakeFromNap(); });
                 return;
             }
             ESP_LOGW(TAG, "Wi-Fi try failed: %s", has_address ? "server silent" : "no address");

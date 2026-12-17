@@ -7,6 +7,7 @@
 #include <esp_heap_caps.h>
 #include <esp_http_server.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 
 #define TAG "SantaRemote"
 
@@ -71,6 +72,17 @@ static esp_err_t HandleState(httpd_req_t* req) {
     return Allowed(req) ? Reply(req, "200 OK", StateName()) : ESP_FAIL;
 }
 
+static std::string start_report_text;
+static std::function<void()> wake_up;
+
+static esp_err_t HandleStart(httpd_req_t* req) {
+    if (!Allowed(req)) {
+        return ESP_FAIL;
+    }
+    std::string text = start_report_text + "; up " + std::to_string(esp_timer_get_time() / 1000000) + " s";
+    return Reply(req, "200 OK", text.c_str());
+}
+
 static esp_err_t HandleSay(httpd_req_t* req) {
     if (!Allowed(req) || !Ready(req)) {
         return ESP_FAIL;
@@ -92,6 +104,11 @@ static esp_err_t HandleDo(httpd_req_t* req) {
     if (action.empty()) {
         return ESP_FAIL;
     }
+    if (action == "wake") {
+        ESP_LOGI(TAG, "Do: wake");
+        wake_up();
+        return Reply(req, "200 OK", "ok");
+    }
     const char* tool = RemoteActionTool(action);
     if (tool == nullptr) {
         Reply(req, "404 Not Found", "unknown action");
@@ -104,11 +121,13 @@ static esp_err_t HandleDo(httpd_req_t* req) {
     return Reply(req, "200 OK", "ok");
 }
 
-void StartRemoteServer() {
+void StartRemoteServer(const std::string& start_report, std::function<void()> wake) {
     static httpd_handle_t server = nullptr;
     if (server != nullptr || SANTA_REMOTE_PASSWORD[0] == '\0') {
         return;
     }
+    start_report_text = start_report;
+    wake_up = std::move(wake);
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.stack_size = 6144;
     config.task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;  // internal RAM is nearly used up
@@ -123,6 +142,7 @@ void StartRemoteServer() {
     }
     const httpd_uri_t routes[] = {
         {.uri = "/", .method = HTTP_GET, .handler = HandleState, .user_ctx = nullptr},
+        {.uri = "/start", .method = HTTP_GET, .handler = HandleStart, .user_ctx = nullptr},
         {.uri = "/say", .method = HTTP_POST, .handler = HandleSay, .user_ctx = nullptr},
         {.uri = "/do", .method = HTTP_POST, .handler = HandleDo, .user_ctx = nullptr},
     };

@@ -35,12 +35,13 @@ replaces `config/emotions.yaml`.
 ```bash
 . heysanta/.env
 curl -H "Authorization: Bearer $SANTA_REMOTE_PASSWORD" -d "Sing Jingle Bells." http://ROBOT/say
-curl -H "Authorization: Bearer $SANTA_REMOTE_PASSWORD" -d sleep http://ROBOT/do     # or dance
+curl -H "Authorization: Bearer $SANTA_REMOTE_PASSWORD" -d sleep http://ROBOT/do     # or wake, or dance
 curl -H "Authorization: Bearer $SANTA_REMOTE_PASSWORD" http://ROBOT/                # idle, speaking...
+curl -H "Authorization: Bearer $SANTA_REMOTE_PASSWORD" http://ROBOT/start           # why he last started
 ```
 
-This is plain HTTP: use it on your home network only. While he sleeps his Wi-Fi is off, and only
-his button wakes him.
+This is plain HTTP: use it on your home network only. While he sleeps his eyes
+are dark but the Wi-Fi stays on, so any command or his button wakes him.
 
 ## Tests
 
